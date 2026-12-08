@@ -25,4 +25,7 @@ interface MoveLogDao {
 
     @Query("SELECT EXISTS(SELECT 1 FROM move_logs WHERE sourcePath = :sourcePath AND status = 'SUCCESS')")
     suspend fun hasLogForSource(sourcePath: String): Boolean
+
+    @Query("SELECT * FROM move_logs WHERE ruleId = :ruleId ORDER BY timestamp DESC, id DESC LIMIT 1")
+    suspend fun getLatestLogForRule(ruleId: Long): MoveLogEntity?
 }

@@ -8,10 +8,13 @@ import com.example.movetasker.worker.RuleScanWorker
 
 object MoveTaskerController {
     fun startMonitoring(context: Context) {
-        if (!PermissionHelper.hasAllFilesAccess(context)) return
-        val intent = Intent(context, FileWatchService::class.java)
-        ContextCompat.startForegroundService(context, intent)
         RuleScanWorker.schedule(context)
+        val serviceIntent = Intent(context, FileWatchService::class.java)
+        if (PermissionHelper.hasAllFilesAccess(context)) {
+            ContextCompat.startForegroundService(context, serviceIntent)
+        } else {
+            context.stopService(serviceIntent)
+        }
     }
 
     fun stopMonitoring(context: Context) {

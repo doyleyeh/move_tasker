@@ -3,10 +3,8 @@ package com.example.movetasker.ui.screens
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
-import android.provider.DocumentsContract
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
@@ -16,18 +14,17 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material3.Button
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExposedDropdownMenuBox
 import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MenuAnchorType
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -38,22 +35,30 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import com.example.movetasker.data.entity.ConflictPolicy
 import com.example.movetasker.data.entity.FileTypeFilter
+import com.example.movetasker.data.entity.RuleEntity
+import com.example.movetasker.data.entity.TransferMode
+import com.example.movetasker.storage.EndpointResolver
+import com.example.movetasker.util.PermissionHelper
 import com.example.movetasker.viewmodel.RulesViewModel
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -69,26 +74,65 @@ fun RuleEditorScreen(
 
     val context = LocalContext.current
     val scrollState = rememberScrollState()
+    val coroutineScope = rememberCoroutineScope()
+    val sourcePickGeneration = remember { AtomicInteger(0) }
+    val destinationPickGeneration = remember { AtomicInteger(0) }
+    var grantRevision by rememberSaveable { mutableStateOf(0) }
 
-    var name by rememberSaveable { mutableStateOf(existingRule?.name ?: "") }
-    var source by rememberSaveable { mutableStateOf(existingRule?.sourcePath ?: "") }
-    var destination by rememberSaveable { mutableStateOf(existingRule?.destinationPath ?: "") }
-    var extensions by rememberSaveable { mutableStateOf(existingRule?.extensionsFilter ?: "") }
-    var enabled by rememberSaveable { mutableStateOf(existingRule?.enabled ?: true) }
-    var fileType by rememberSaveable { mutableStateOf(existingRule?.fileTypeFilter ?: FileTypeFilter.IMAGE) }
-    var dropdownExpanded by remember { mutableStateOf(false) }
-    var textFieldSize by remember { mutableStateOf(IntSize.Zero) }
+    var initializedForRuleId by rememberSaveable { mutableStateOf<Long?>(null) }
+    var name by rememberSaveable { mutableStateOf("") }
+    var source by rememberSaveable { mutableStateOf("") }
+    var sourceUri by rememberSaveable { mutableStateOf<String?>(null) }
+    var destination by rememberSaveable { mutableStateOf("") }
+    var destinationUri by rememberSaveable { mutableStateOf<String?>(null) }
+    var extensions by rememberSaveable { mutableStateOf("") }
+    var enabled by rememberSaveable { mutableStateOf(true) }
+    var fileType by rememberSaveable { mutableStateOf(FileTypeFilter.IMAGE) }
+    var transferMode by rememberSaveable { mutableStateOf(TransferMode.MOVE) }
+    var includeSubfolders by rememberSaveable { mutableStateOf(false) }
+    var conflictPolicy by rememberSaveable { mutableStateOf(ConflictPolicy.RENAME) }
+    var wifiOnly by rememberSaveable { mutableStateOf(false) }
 
     val sourcePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         uri?.let {
             persistUriPermission(context, it)
-            source = formatDirectoryDisplayName(it)
+            grantRevision++
+            val pickedUriString = it.toString()
+            val generation = sourcePickGeneration.incrementAndGet()
+            if (sourceUri != pickedUriString) {
+                source = ""
+            }
+            sourceUri = pickedUriString
+            val appContext = context.applicationContext ?: context
+            coroutineScope.launch {
+                val displayName = withContext(Dispatchers.IO) {
+                    EndpointResolver.formatSafDisplayName(appContext, it)
+                }
+                if (sourcePickGeneration.get() == generation && sourceUri == pickedUriString) {
+                    source = displayName
+                }
+            }
         }
     }
     val destinationPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         uri?.let {
             persistUriPermission(context, it)
-            destination = formatDirectoryDisplayName(it)
+            grantRevision++
+            val pickedUriString = it.toString()
+            val generation = destinationPickGeneration.incrementAndGet()
+            if (destinationUri != pickedUriString) {
+                destination = ""
+            }
+            destinationUri = pickedUriString
+            val appContext = context.applicationContext ?: context
+            coroutineScope.launch {
+                val displayName = withContext(Dispatchers.IO) {
+                    EndpointResolver.formatSafDisplayName(appContext, it)
+                }
+                if (destinationPickGeneration.get() == generation && destinationUri == pickedUriString) {
+                    destination = displayName
+                }
+            }
         }
     }
 
@@ -96,15 +140,77 @@ fun RuleEditorScreen(
     val openDestinationBrowser = { destinationPicker.launch(null) }
 
     LaunchedEffect(existingRule) {
-        existingRule?.let { rule ->
+        val rule = existingRule ?: return@LaunchedEffect
+        if (initializedForRuleId != rule.id) {
             name = rule.name
             source = rule.sourcePath
+            sourceUri = rule.sourceUri
             destination = rule.destinationPath
+            destinationUri = rule.destinationUri
             extensions = rule.extensionsFilter.orEmpty()
             enabled = rule.enabled
             fileType = rule.fileTypeFilter
+            transferMode = rule.transferMode
+            includeSubfolders = rule.includeSubfolders
+            conflictPolicy = rule.conflictPolicy
+            wifiOnly = rule.wifiOnly
+            initializedForRuleId = rule.id
         }
     }
+
+    val isSourceNonPrimarySaf = EndpointResolver.isNonPrimarySafUri(sourceUri)
+    val isDestinationNonPrimarySaf = EndpointResolver.isNonPrimarySafUri(destinationUri)
+    val showWifiOnly = isSourceNonPrimarySaf || isDestinationNonPrimarySaf
+
+    val staticOverlapError = if (
+        (source.isNotBlank() || !sourceUri.isNullOrBlank()) &&
+        (destination.isNotBlank() || !destinationUri.isNullOrBlank())
+    ) {
+        EndpointResolver.checkOverlapError(
+            sourcePath = source.trim(),
+            sourceUri = sourceUri,
+            destPath = destination.trim(),
+            destUri = destinationUri,
+            includeSubfolders = includeSubfolders
+        )
+    } else {
+        null
+    }
+
+    val check = folderChecks(existingRule, sourceUri, destinationUri, transferMode, includeSubfolders, grantRevision > 0)
+    val needsCheck = staticOverlapError == null && check != FolderChecks() && source.isNotBlank() && destination.isNotBlank()
+    val validation = remember(sourceUri, destinationUri, transferMode, includeSubfolders, grantRevision, check, needsCheck) {
+        mutableStateOf<FolderValidation>(if (needsCheck) FolderValidation.Pending else FolderValidation.Done(null))
+    }
+    LaunchedEffect(validation) {
+        if (!needsCheck) return@LaunchedEffect
+        val error = withContext(Dispatchers.IO) {
+            try {
+                val grants = context.contentResolver.persistedUriPermissions
+                val readable = grants.filter { it.isReadPermission }.mapTo(mutableSetOf()) { it.uri.toString() }
+                val writable = grants.filter { it.isWritePermission }.mapTo(mutableSetOf()) { it.uri.toString() }
+                val localAccess = PermissionHelper.hasAllFilesAccess(context)
+                fun needsGrant(uri: String?) = uri != null && (!localAccess || EndpointResolver.isNonPrimarySafUri(uri))
+                folderGrantError(sourceUri.takeIf { check.source && needsGrant(it) },
+                    destinationUri.takeIf { check.destination && needsGrant(it) }, transferMode, readable, writable)
+                    ?: if (check.overlap) {
+                        EndpointResolver.checkOverlapError(context, source.trim(), sourceUri, destination.trim(), destinationUri, true)
+                    } else null
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                "Could not check folder access. Select the folders again."
+            }
+        }
+        validation.value = FolderValidation.Done(error)
+    }
+    val folderError = staticOverlapError ?: (validation.value as? FolderValidation.Done)?.error
+
+    val canSave = (ruleId == null || existingRule != null) &&
+        name.isNotBlank() &&
+        source.isNotBlank() &&
+        destination.isNotBlank() &&
+        validation.value != FolderValidation.Pending && folderError == null
 
     Scaffold(
         topBar = { TopAppBar(title = { Text(if (ruleId == null) "Add Rule" else "Edit Rule") }) }
@@ -130,60 +236,91 @@ fun RuleEditorScreen(
                     label = "Source folder path",
                     value = source,
                     onBrowse = openSourceBrowser,
-                    supportingText = "Tap to pick the folder the files start in."
+                    supportingText = if (isSourceNonPrimarySaf) {
+                        "Cloud/SAF folders sync on schedule (30 min) and via Run once."
+                    } else {
+                        "Tap to pick the folder the files start in."
+                    },
+                    isError = folderError != null
                 )
                 Spacer(modifier = Modifier.height(2.dp))
                 DirectoryField(
                     label = "Destination folder path",
                     value = destination,
                     onBrowse = openDestinationBrowser,
-                    supportingText = "Where matching files should be moved."
+                    supportingText = if (transferMode == TransferMode.COPY) {
+                        "Where matching files should be copied."
+                    } else {
+                        "Where matching files should be moved."
+                    },
+                    isError = folderError != null
                 )
+                if (validation.value == FolderValidation.Pending) {
+                    Text("Checking folder access…", style = MaterialTheme.typography.bodySmall)
+                }
+                if (folderError != null) {
+                    Text(
+                        text = folderError,
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+            }
+            Section(title = "Transfer options") {
+                LabeledDropdownField(
+                    label = "Transfer mode",
+                    selectedOption = transferMode,
+                    options = listOf(TransferMode.MOVE, TransferMode.COPY),
+                    optionLabel = ::transferModeLabel,
+                    onOptionSelected = { transferMode = it }
+                )
+                if (isSourceNonPrimarySaf && transferMode == TransferMode.MOVE) {
+                    Text(
+                        text = "Tip: Android SAF cannot detect files kept open for writing by another app. Prefer Copy mode if another app actively edits files in this source folder.",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+                Spacer(modifier = Modifier.height(2.dp))
+                ToggleOptionRow(
+                    title = "Include subfolders",
+                    description = "Include files in nested folders and preserve folder structure",
+                    checked = includeSubfolders,
+                    onCheckedChange = { includeSubfolders = it }
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+                LabeledDropdownField(
+                    label = "When file exists",
+                    selectedOption = conflictPolicy,
+                    options = listOf(
+                        ConflictPolicy.RENAME,
+                        ConflictPolicy.SKIP,
+                        ConflictPolicy.OVERWRITE
+                    ),
+                    optionLabel = ::conflictPolicyLabel,
+                    onOptionSelected = { conflictPolicy = it }
+                )
+                if (showWifiOnly) {
+                    Spacer(modifier = Modifier.height(2.dp))
+                    ToggleOptionRow(
+                        title = "Wi-Fi only (background)",
+                        description = "Only run background sync on Wi-Fi. Manual Run once always runs immediately.",
+                        checked = wifiOnly,
+                        onCheckedChange = { wifiOnly = it }
+                    )
+                }
             }
             Section(title = "File filters") {
-                val density = LocalDensity.current
-                ExposedDropdownMenuBox(
-                    expanded = dropdownExpanded,
-                    onExpandedChange = { dropdownExpanded = !dropdownExpanded }
-                ) {
-                    OutlinedTextField(
-                        value = fileType.name.lowercase().replaceFirstChar { it.titlecase(Locale.ROOT) },
-                        onValueChange = {},
-                        readOnly = true,
-                        modifier = Modifier
-                            .menuAnchor()
-                            .fillMaxWidth()
-                            .onGloballyPositioned { coordinates ->
-                                textFieldSize = coordinates.size
-                            },
-                        label = { Text("File type") },
-                        trailingIcon = {
-                            ExposedDropdownMenuDefaults.TrailingIcon(expanded = dropdownExpanded)
-                        },
-                        colors = ExposedDropdownMenuDefaults.outlinedTextFieldColors()
-                    )
-                    DropdownMenu(
-                        expanded = dropdownExpanded,
-                        onDismissRequest = { dropdownExpanded = false },
-                        modifier = if (textFieldSize.width > 0) {
-                            Modifier.width(with(density) { textFieldSize.width.toDp() })
-                        } else {
-                            Modifier
-                        }
-                    ) {
-                        FileTypeFilter.values().forEach { option ->
-                            DropdownMenuItem(
-                                text = {
-                                    Text(option.name.lowercase().replaceFirstChar { it.titlecase(Locale.ROOT) })
-                                },
-                                onClick = {
-                                    fileType = option
-                                    dropdownExpanded = false
-                                }
-                            )
-                        }
-                    }
-                }
+                LabeledDropdownField(
+                    label = "File type",
+                    selectedOption = fileType,
+                    options = FileTypeFilter.entries,
+                    optionLabel = { option ->
+                        option.name.lowercase(Locale.ROOT)
+                            .replaceFirstChar { it.titlecase(Locale.ROOT) }
+                    },
+                    onOptionSelected = { fileType = it }
+                )
                 Spacer(modifier = Modifier.height(2.dp))
                 OutlinedTextField(
                     value = extensions,
@@ -200,7 +337,6 @@ fun RuleEditorScreen(
                     }
                 )
                 if (fileType == FileTypeFilter.IMAGE || fileType == FileTypeFilter.VIDEO) {
-                    // Spacer(modifier = Modifier.height(2.dp))
                     val normalizedExtensions = extensions
                         .split(",")
                         .map { it.trim() }
@@ -218,8 +354,7 @@ fun RuleEditorScreen(
                 }
             }
             Column(
-                modifier = Modifier.fillMaxWidth(),
-                // verticalArrangement = Arrangement.spacedBy(8.dp)
+                modifier = Modifier.fillMaxWidth()
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -256,14 +391,20 @@ fun RuleEditorScreen(
                             name = name.trim(),
                             source = source.trim(),
                             destination = destination.trim(),
+                            sourceUri = sourceUri,
+                            destinationUri = destinationUri,
                             typeFilter = fileType,
                             extensions = extensions.trim(),
-                            enabled = enabled
+                            enabled = enabled,
+                            transferMode = transferMode,
+                            includeSubfolders = includeSubfolders,
+                            conflictPolicy = conflictPolicy,
+                            wifiOnly = if (showWifiOnly) wifiOnly else false
                         )
                         onFinished()
                     },
                     modifier = Modifier.weight(1f),
-                    enabled = name.isNotBlank() && source.isNotBlank() && destination.isNotBlank()
+                    enabled = canSave
                 ) {
                     Text("Save")
                 }
@@ -290,30 +431,103 @@ private fun Section(
     }
 }
 
+@Composable
+private fun ToggleOptionRow(
+    title: String,
+    description: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleMedium
+            )
+            Text(
+                text = description,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun <T> LabeledDropdownField(
+    label: String,
+    selectedOption: T,
+    options: List<T>,
+    optionLabel: (T) -> String,
+    onOptionSelected: (T) -> Unit
+) {
+    var expanded by remember { mutableStateOf(false) }
+
+    ExposedDropdownMenuBox(
+        expanded = expanded,
+        onExpandedChange = { expanded = !expanded }
+    ) {
+        OutlinedTextField(
+            value = optionLabel(selectedOption),
+            onValueChange = {},
+            readOnly = true,
+            modifier = Modifier
+                .menuAnchor(MenuAnchorType.PrimaryNotEditable)
+                .fillMaxWidth(),
+            label = { Text(label) },
+            trailingIcon = {
+                ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded)
+            },
+            colors = ExposedDropdownMenuDefaults.outlinedTextFieldColors()
+        )
+        ExposedDropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { expanded = false }
+        ) {
+            options.forEach { option ->
+                DropdownMenuItem(
+                    text = { Text(optionLabel(option)) },
+                    onClick = {
+                        onOptionSelected(option)
+                        expanded = false
+                    }
+                )
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun DirectoryField(
     label: String,
     value: String,
     onBrowse: () -> Unit,
-    supportingText: String
+    supportingText: String,
+    isError: Boolean = false
 ) {
-    // We don't actually need a real expanded state, but the Box needs one.
-    var dummyExpanded by remember { mutableStateOf(false) }
-
     ExposedDropdownMenuBox(
-        expanded = dummyExpanded,
+        expanded = false,
         onExpandedChange = {
-            // Any tap on the whole bar comes here
             onBrowse()
         }
     ) {
         OutlinedTextField(
             value = value,
-            onValueChange = {},          // read-only field
+            onValueChange = {},
             readOnly = true,
+            isError = isError,
             modifier = Modifier
-                .menuAnchor()
+                .menuAnchor(MenuAnchorType.PrimaryNotEditable)
                 .fillMaxWidth(),
             label = { Text(label) },
             supportingText = { Text(supportingText) },
@@ -325,32 +539,61 @@ private fun DirectoryField(
             },
             colors = ExposedDropdownMenuDefaults.outlinedTextFieldColors()
         )
-
-        // No DropdownMenu here – we just use the box for its clickable styling.
     }
 }
 
-private fun formatDirectoryDisplayName(uri: Uri): String {
-    val docId = DocumentsContract.getTreeDocumentId(uri)
-    val parts = docId.split(":")
-    val root = parts.getOrNull(0).orEmpty()
-    val relativePath = parts.getOrNull(1).orEmpty()
-    val basePath = when (root.lowercase(Locale.ROOT)) {
-        "primary" -> "/storage/emulated/0"
-        else -> root
-    }
-    return if (relativePath.isNotEmpty()) {
-        "$basePath/${relativePath.replace(":", "/")}"
-    } else {
-        basePath
-    }
+private fun transferModeLabel(mode: TransferMode): String = when (mode) {
+    TransferMode.MOVE -> "Move (delete original)"
+    TransferMode.COPY -> "Copy (keep original)"
+}
+
+private fun conflictPolicyLabel(policy: ConflictPolicy): String = when (policy) {
+    ConflictPolicy.RENAME -> "Rename (keep both)"
+    ConflictPolicy.SKIP -> "Skip"
+    ConflictPolicy.OVERWRITE -> "Overwrite"
+}
+
+private sealed interface FolderValidation {
+    data object Pending : FolderValidation
+    data class Done(val error: String?) : FolderValidation
+}
+
+internal data class FolderChecks(val source: Boolean = false, val destination: Boolean = false, val overlap: Boolean = false)
+
+internal fun folderChecks(
+    saved: RuleEntity?, sourceUri: String?, destinationUri: String?, mode: TransferMode,
+    recursive: Boolean, pickedAgain: Boolean
+): FolderChecks {
+    val sourceChanged = pickedAgain || sourceUri != saved?.sourceUri
+    val destinationChanged = pickedAgain || destinationUri != saved?.destinationUri
+    return FolderChecks(
+        source = sourceUri != null && (sourceChanged || (mode == TransferMode.MOVE && saved?.transferMode != mode)),
+        destination = destinationUri != null && destinationChanged,
+        overlap = recursive && sourceUri != null && destinationUri != null &&
+            (sourceChanged || destinationChanged || saved?.includeSubfolders != true)
+    )
+}
+
+internal fun folderGrantError(
+    sourceUri: String?, destinationUri: String?, mode: TransferMode, readable: Set<String>, writable: Set<String>
+): String? = when {
+    sourceUri != null && sourceUri !in readable -> "Select a source folder that grants persistent read access."
+    sourceUri != null && mode == TransferMode.MOVE && sourceUri !in writable ->
+        "Move needs write access to the source. Choose Copy or select a writable source folder."
+    destinationUri != null && (destinationUri !in readable || destinationUri !in writable) ->
+        "Select a destination folder that grants persistent read and write access."
+    else -> null
 }
 
 private fun persistUriPermission(context: Context, uri: Uri) {
-    val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+    val readWriteFlags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
     try {
-        context.contentResolver.takePersistableUriPermission(uri, flags)
+        context.contentResolver.takePersistableUriPermission(uri, readWriteFlags)
     } catch (_: SecurityException) {
-        // ignore if permission can't be persisted
+        try {
+            context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        } catch (_: SecurityException) {
+            // ignore if permission can't be persisted
+        }
     }
 }

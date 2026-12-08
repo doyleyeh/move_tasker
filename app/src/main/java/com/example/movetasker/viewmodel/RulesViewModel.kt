@@ -4,17 +4,18 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.movetasker.MoveTaskerApplication
+import com.example.movetasker.data.entity.ConflictPolicy
 import com.example.movetasker.data.entity.FileTypeFilter
-import com.example.movetasker.data.entity.MoveStatus
 import com.example.movetasker.data.entity.RuleEntity
+import com.example.movetasker.data.entity.TransferMode
 import com.example.movetasker.data.repository.MoveTaskerRepository
 import com.example.movetasker.util.MoveTaskerPreferenceManager
-import com.example.movetasker.util.FileMover
-import com.example.movetasker.util.FileRuleEvaluator
-import java.io.File
+import com.example.movetasker.util.RuleExecutor
+import com.example.movetasker.util.RuleRunResult
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -22,7 +23,9 @@ import kotlinx.coroutines.withContext
 class RulesViewModel(application: Application) : AndroidViewModel(application) {
     private val repository: MoveTaskerRepository
     private val preferenceManager: MoveTaskerPreferenceManager
+    private val ruleExecutor: RuleExecutor
 
+    internal val loadedRules: StateFlow<List<RuleEntity>?>
     val rules: StateFlow<List<RuleEntity>>
     val moveTaskerEnabled: StateFlow<Boolean>
 
@@ -30,7 +33,11 @@ class RulesViewModel(application: Application) : AndroidViewModel(application) {
         val app = getApplication<MoveTaskerApplication>()
         repository = app.repository
         preferenceManager = app.preferenceManager
-        rules = repository.getRules()
+        ruleExecutor = app.ruleExecutor
+        loadedRules = repository.getRules()
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
+        rules = loadedRules
+            .map { it.orEmpty() }
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
         moveTaskerEnabled = preferenceManager.moveTaskerEnabledFlow()
             .stateIn(viewModelScope, SharingStarted.Eagerly, preferenceManager.isMoveTaskerEnabled())
@@ -38,7 +45,7 @@ class RulesViewModel(application: Application) : AndroidViewModel(application) {
 
     fun toggleRule(rule: RuleEntity, enabled: Boolean) {
         viewModelScope.launch {
-            repository.updateRule(rule.copy(enabled = enabled))
+            repository.setRuleEnabled(rule.id, enabled)
         }
     }
 
@@ -51,22 +58,48 @@ class RulesViewModel(application: Application) : AndroidViewModel(application) {
         name: String,
         source: String,
         destination: String,
+        sourceUri: String? = null,
+        destinationUri: String? = null,
         typeFilter: FileTypeFilter,
         extensions: String?,
-        enabled: Boolean
+        enabled: Boolean,
+        transferMode: TransferMode = TransferMode.MOVE,
+        includeSubfolders: Boolean = false,
+        conflictPolicy: ConflictPolicy = ConflictPolicy.RENAME,
+        wifiOnly: Boolean = false
     ) {
-        if (name.isBlank() || source.isBlank() || destination.isBlank()) return
+        val trimmedName = name.trim()
+        val trimmedSource = source.trim()
+        val trimmedDestination = destination.trim()
+        val normalizedSourceUri = sourceUri?.trim()?.ifEmpty { null }
+        val normalizedDestinationUri = destinationUri?.trim()?.ifEmpty { null }
+        if (trimmedName.isBlank() ||
+            (trimmedSource.isBlank() && normalizedSourceUri == null) ||
+            (trimmedDestination.isBlank() && normalizedDestinationUri == null)
+        ) {
+            return
+        }
         val rule = RuleEntity(
             id = id,
-            name = name,
-            sourcePath = source,
-            destinationPath = destination,
+            name = trimmedName,
+            sourcePath = trimmedSource,
+            destinationPath = trimmedDestination,
             fileTypeFilter = typeFilter,
             extensionsFilter = extensions?.trim()?.ifEmpty { null },
-            enabled = enabled
+            enabled = enabled,
+            sourceUri = normalizedSourceUri,
+            destinationUri = normalizedDestinationUri,
+            transferMode = transferMode,
+            includeSubfolders = includeSubfolders,
+            conflictPolicy = conflictPolicy,
+            wifiOnly = wifiOnly
         )
         viewModelScope.launch {
-            if (id == 0L) repository.insertRule(rule) else repository.updateRule(rule)
+            if (id == 0L) {
+                repository.insertRule(rule)
+            } else {
+                repository.updateRule(rule)
+            }
         }
     }
 
@@ -76,40 +109,17 @@ class RulesViewModel(application: Application) : AndroidViewModel(application) {
         preferenceManager.setMoveTaskerEnabled(enabled)
     }
 
-    fun runRuleOnce(rule: RuleEntity, onComplete: (Int, Int) -> Unit = { _, _ -> }) {
+    fun runRuleOnce(rule: RuleEntity, onComplete: (RuleRunResult) -> Unit = {}) {
         viewModelScope.launch {
-            val result = withContext(Dispatchers.IO) { executeRuleOnce(rule) }
-            onComplete(result.first, result.second)
+            val result = withContext(Dispatchers.IO) {
+                ruleExecutor.executeRule(
+                    rule = rule,
+                    respectWifiOnly = false,
+                    skipIfLocked = false
+                )
+            }
+            onComplete(result)
         }
     }
 
-    private suspend fun executeRuleOnce(rule: RuleEntity): Pair<Int, Int> {
-        val sourceDir = File(rule.sourcePath)
-        if (!sourceDir.exists() || !sourceDir.isDirectory) return 0 to 0
-        val files = sourceDir.listFiles()?.filter { FileRuleEvaluator.matches(rule, it) } ?: emptyList()
-        var moved = 0
-        var failed = 0
-        files.forEach { file ->
-            try {
-                val movedFile = FileMover.moveFile(file, File(rule.destinationPath))
-                repository.saveMoveResult(
-                    rule = rule,
-                    sourceFilePath = file.absolutePath,
-                    destinationFilePath = movedFile.absolutePath,
-                    status = MoveStatus.SUCCESS
-                )
-                moved++
-            } catch (t: Throwable) {
-                failed++
-                repository.saveMoveResult(
-                    rule = rule,
-                    sourceFilePath = file.absolutePath,
-                    destinationFilePath = File(rule.destinationPath, file.name).absolutePath,
-                    status = MoveStatus.FAILED,
-                    error = t.message
-                )
-            }
-        }
-        return moved to failed
-    }
 }

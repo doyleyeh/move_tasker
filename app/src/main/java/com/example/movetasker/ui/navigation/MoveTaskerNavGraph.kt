@@ -11,10 +11,10 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
-import com.example.movetasker.util.MoveTaskerController
 import com.example.movetasker.ui.screens.LogsScreen
 import com.example.movetasker.ui.screens.RuleEditorScreen
 import com.example.movetasker.ui.screens.RulesScreen
+import com.example.movetasker.util.MoveTaskerController
 import com.example.movetasker.viewmodel.LogsViewModel
 import com.example.movetasker.viewmodel.RulesViewModel
 
@@ -28,13 +28,22 @@ fun MoveTaskerNavHost(
     logsViewModel: LogsViewModel = viewModel()
 ) {
     val navController = rememberNavController()
-    val rules by rulesViewModel.rules.collectAsState()
+    val loadedRules by rulesViewModel.loadedRules.collectAsState()
+    val rulesLoaded = loadedRules != null
+    val rules = loadedRules.orEmpty()
     val moveTaskerEnabled by rulesViewModel.moveTaskerEnabled.collectAsState()
     val logs by logsViewModel.logs.collectAsState()
     val context = LocalContext.current
 
-    LaunchedEffect(moveTaskerEnabled, permissionsGranted) {
-        if (moveTaskerEnabled && permissionsGranted) {
+    val hasEnabledSafRule = rules.any { it.enabled && it.isSafCapable() }
+    val hasAnySafRule = rules.any { it.isSafCapable() }
+    val hasLocalOnlyRules = rules.any { !it.isSafCapable() }
+    val canAutomate = permissionsGranted || hasEnabledSafRule
+    val canToggleAutomation = permissionsGranted || hasAnySafRule
+
+    LaunchedEffect(moveTaskerEnabled, canAutomate, permissionsGranted, rulesLoaded) {
+        if (!rulesLoaded && !permissionsGranted) return@LaunchedEffect
+        if (moveTaskerEnabled && canAutomate) {
             MoveTaskerController.startMonitoring(context)
         } else {
             MoveTaskerController.stopMonitoring(context)
@@ -45,7 +54,10 @@ fun MoveTaskerNavHost(
         composable("rules") {
             RulesScreen(
                 rules = rules,
+                rulesLoaded = rulesLoaded,
                 moveTaskerEnabled = moveTaskerEnabled,
+                canToggleAutomation = canToggleAutomation,
+                hasLocalOnlyRules = hasLocalOnlyRules,
                 onToggleMoveTasker = { rulesViewModel.setMoveTaskerEnabled(it) },
                 onAddRule = { navController.navigate("editor?ruleId=-1") },
                 onEditRule = { id -> navController.navigate("editor?ruleId=$id") },

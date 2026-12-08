@@ -1,4 +1,5 @@
 # Gradle
+.kotlin/
 .gradle/
 build/
 !gradle/wrapper/gradle-wrapper.jar
@@ -26,6 +27,7 @@ captures/
 
 # Generated files
 app/build/
+/app/release/
 */build/
 
 # Keystore files
@@ -33,6 +35,13 @@ app/build/
 *.keystore
 *.pem
 *.p12
+*.pfx
+*.key
+keystore.properties
+key.properties
+.env
+.env.*
+!.env.example
 
 # Firebase / Google services
 google-services.json
@@ -52,3 +61,8 @@ Desktop.ini
 
 # Jetifier
 .jetifier-cache/
+
+# Local development and signing material
+.superpowers/
+/docs/superpowers/
+*.dpapi

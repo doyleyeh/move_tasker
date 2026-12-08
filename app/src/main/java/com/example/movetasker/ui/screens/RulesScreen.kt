@@ -4,11 +4,11 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
@@ -43,21 +43,28 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.movetasker.data.entity.ConflictPolicy
 import com.example.movetasker.data.entity.RuleEntity
+import com.example.movetasker.data.entity.TransferMode
+import com.example.movetasker.util.RuleRunResult
+import java.util.Locale
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun RulesScreen(
     rules: List<RuleEntity>,
+    rulesLoaded: Boolean = true,
     moveTaskerEnabled: Boolean,
+    canToggleAutomation: Boolean,
+    hasLocalOnlyRules: Boolean,
     onToggleMoveTasker: (Boolean) -> Unit,
     onAddRule: () -> Unit,
     onEditRule: (Long) -> Unit,
     onViewLogs: () -> Unit,
     onToggleRule: (RuleEntity, Boolean) -> Unit,
     onDeleteRule: (RuleEntity) -> Unit,
-    onRunRule: (RuleEntity, (Int, Int) -> Unit) -> Unit,
+    onRunRule: (RuleEntity, (RuleRunResult) -> Unit) -> Unit,
     permissionsGranted: Boolean,
     legacyPermissionsAvailable: Boolean,
     onRequestAllFilesPermission: () -> Unit,
@@ -65,16 +72,11 @@ fun RulesScreen(
 ) {
     val snackbarHostState = remember { SnackbarHostState() }
     val coroutineScope = rememberCoroutineScope()
-    var showPermissionDialog by rememberSaveable { mutableStateOf(!permissionsGranted) }
+    var showPermissionDialog by rememberSaveable { mutableStateOf(false) }
     var runningRuleIds by remember { mutableStateOf(setOf<Long>()) }
 
     LaunchedEffect(permissionsGranted) {
-        if (!permissionsGranted) {
-            showPermissionDialog = true
-            coroutineScope.launch {
-                snackbarHostState.showSnackbar("Storage permission required to automate file moves.")
-            }
-        } else {
+        if (permissionsGranted) {
             showPermissionDialog = false
         }
     }
@@ -82,25 +84,22 @@ fun RulesScreen(
     val handleRunRule: (RuleEntity) -> Unit = { rule ->
         if (!runningRuleIds.contains(rule.id)) {
             runningRuleIds = runningRuleIds + rule.id
-            onRunRule(rule) { moved, failed ->
+            onRunRule(rule) { result ->
                 runningRuleIds = runningRuleIds - rule.id
                 coroutineScope.launch {
-                    val message = when {
-                        moved == 0 && failed == 0 -> "No matching files found."
-                        failed == 0 -> "Moved $moved file(s)."
-                        else -> "Moved $moved, failed $failed."
-                    }
-                    snackbarHostState.showSnackbar(message)
+                    snackbarHostState.showSnackbar(formatRunResultMessage(rule, result))
                 }
             }
         }
     }
 
     val handleToggle: (Boolean) -> Unit = { enabled ->
-        if (enabled && !permissionsGranted) {
+        if (enabled && !rulesLoaded && !permissionsGranted) {
+            // Wait for Room rules to finish loading before showing permission UI
+        } else if (enabled && !canToggleAutomation) {
             showPermissionDialog = true
             coroutineScope.launch {
-                snackbarHostState.showSnackbar("Grant access first to enable automation.")
+                snackbarHostState.showSnackbar("Grant storage access or add a SAF rule to enable automation.")
             }
         } else {
             onToggleMoveTasker(enabled)
@@ -140,8 +139,9 @@ fun RulesScreen(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column(modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         Text(
                             "Move Automation",
@@ -149,7 +149,7 @@ fun RulesScreen(
                             fontWeight = FontWeight.SemiBold
                         )
                         Text(
-                            text = "Monitor folders in the background and move files that match your rules.",
+                            text = "Monitor folders in the background and transfer files that match your rules.",
                             style = MaterialTheme.typography.bodySmall
                         )
                     }
@@ -158,12 +158,26 @@ fun RulesScreen(
                         onCheckedChange = handleToggle
                     )
                 }
-                if (!permissionsGranted) {
-                    Text(
-                        "Requires storage permission before enabling.",
-                        color = MaterialTheme.colorScheme.error,
-                        style = MaterialTheme.typography.bodySmall
-                    )
+                if (rulesLoaded && !permissionsGranted && (rules.isEmpty() || hasLocalOnlyRules)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = if (hasLocalOnlyRules) {
+                                "Local folder rules require storage permission for background automation."
+                            } else {
+                                "Grant storage permission for local folder automation, or add a SAF folder rule."
+                            },
+                            color = MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = { showPermissionDialog = true }) {
+                            Text("Grant")
+                        }
+                    }
                 }
             }
             Text(
@@ -191,11 +205,11 @@ fun RulesScreen(
         }
     }
 
-    if (showPermissionDialog && !permissionsGranted) {
+    if (rulesLoaded && showPermissionDialog && !permissionsGranted) {
         AlertDialog(
             onDismissRequest = { showPermissionDialog = false },
             title = { Text("Permissions Required") },
-            text = { Text("Enable storage access so Move Tasker can monitor and move files automatically.") },
+            text = { Text("Enable storage access so Move Tasker can monitor and transfer local files automatically.") },
             confirmButton = {
                 TextButton(onClick = {
                     showPermissionDialog = false
@@ -249,7 +263,15 @@ private fun RuleRow(
                 Switch(checked = rule.enabled, onCheckedChange = onToggle)
             }
             Spacer(modifier = Modifier.height(4.dp))
-            Text("Filter: ${rule.fileTypeFilter} ${rule.extensionsFilter?.let { "($it)" } ?: ""}", style = MaterialTheme.typography.bodySmall)
+            Text(
+                text = formatTransferSummary(rule),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Text(
+                text = "Filter: ${rule.fileTypeFilter}${rule.extensionsFilter?.let { " ($it)" } ?: ""}",
+                style = MaterialTheme.typography.bodySmall
+            )
             Spacer(modifier = Modifier.height(8.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -274,4 +296,56 @@ private fun RuleRow(
             }
         }
     }
+}
+
+internal fun formatTransferSummary(rule: RuleEntity): String {
+    val parts = mutableListOf(
+        when (rule.transferMode) {
+            TransferMode.MOVE -> "Move"
+            TransferMode.COPY -> "Copy"
+        },
+        if (rule.includeSubfolders) "Subfolders" else "Top-level",
+        when (rule.conflictPolicy) {
+            ConflictPolicy.RENAME -> "Rename"
+            ConflictPolicy.SKIP -> "Skip"
+            ConflictPolicy.OVERWRITE -> "Overwrite"
+        }
+    )
+    if (rule.wifiOnly) {
+        parts += "Wi-Fi"
+    }
+    return parts.joinToString(" · ")
+}
+
+internal fun formatRunResultMessage(rule: RuleEntity, result: RuleRunResult): String {
+    val verb = when (rule.transferMode) {
+        TransferMode.MOVE -> "Moved"
+        TransferMode.COPY -> "Copied"
+    }
+    if (!result.error.isNullOrBlank()) {
+        val progressParts = buildList {
+            if (result.transferred > 0) add("$verb ${result.transferred}")
+            if (result.skipped > 0) add("skipped ${result.skipped}")
+            if (result.failed > 0) add("failed ${result.failed}")
+        }
+        return if (progressParts.isEmpty()) {
+            "Error: ${result.error}"
+        } else {
+            val summary = progressParts.joinToString(", ")
+                .replaceFirstChar { it.uppercase(Locale.ROOT) }
+            "$summary. Error: ${result.error}"
+        }
+    }
+    if (result.deferredForWifi) {
+        return "Deferred until connected to Wi-Fi."
+    }
+    if (result.transferred == 0 && result.skipped == 0 && result.failed == 0) {
+        return "No matching files found."
+    }
+    val parts = buildList {
+        if (result.transferred > 0) add("$verb ${result.transferred} file(s)")
+        if (result.skipped > 0) add("skipped ${result.skipped}")
+        if (result.failed > 0) add("failed ${result.failed}")
+    }
+    return parts.joinToString(", ").replaceFirstChar { it.uppercase(Locale.ROOT) } + "."
 }

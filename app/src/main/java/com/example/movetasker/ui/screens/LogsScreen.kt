@@ -9,9 +9,9 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
@@ -21,7 +21,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.movetasker.data.entity.MoveLogEntity
 import com.example.movetasker.data.entity.MoveLogWithRule
+import com.example.movetasker.data.entity.MoveStatus
+import com.example.movetasker.data.entity.TransferMode
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -70,15 +73,24 @@ private fun LogRow(item: MoveLogWithRule) {
         Text(text = log.sourcePath)
         Text(text = "-> ${log.destinationPath}")
         Text(text = formatTimestamp(log.timestamp), style = MaterialTheme.typography.bodySmall)
-        val statusColor = if (log.status.name == "FAILED") {
-            MaterialTheme.colorScheme.error
-        } else {
-            MaterialTheme.colorScheme.primary
+        val statusLabel = formatLogStatusLabel(log)
+        val statusColor = when {
+            log.status == MoveStatus.FAILED -> MaterialTheme.colorScheme.error
+            log.transferMode == TransferMode.COPY -> MaterialTheme.colorScheme.secondary
+            else -> MaterialTheme.colorScheme.primary
         }
-        Text(text = log.status.name, color = statusColor)
+        Text(text = statusLabel, color = statusColor, fontWeight = FontWeight.Medium)
         if (!log.errorMessage.isNullOrBlank()) {
             Text(text = log.errorMessage, color = Color.Gray)
         }
+    }
+}
+
+internal fun formatLogStatusLabel(log: MoveLogEntity): String {
+    return when {
+        log.status == MoveStatus.FAILED -> "FAILED"
+        log.transferMode == TransferMode.COPY -> "COPIED"
+        else -> "MOVED"
     }
 }
 

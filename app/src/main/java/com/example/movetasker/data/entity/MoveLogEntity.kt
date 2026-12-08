@@ -11,5 +11,6 @@ data class MoveLogEntity(
     val destinationPath: String,
     val ruleId: Long,
     val status: MoveStatus,
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    val transferMode: TransferMode = TransferMode.MOVE
 )
