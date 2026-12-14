@@ -160,6 +160,8 @@ public class TestDocumentsProvider extends DocumentsProvider {
     private volatile String partialDocIdPrefix;
     private volatile String partialOnReadPrefix;
     private volatile String failNextQueryId;
+    public static final String EXTRA_ADJUST_BACKUP = "adjustBackup";
+    private volatile boolean adjustBackup;
     private volatile String listingFault;
     private volatile boolean loadingForever = false;
     private volatile boolean loadingOnceThenNotify = false;
@@ -535,6 +537,10 @@ public class TestDocumentsProvider extends DocumentsProvider {
             String parentDocId = parentDocIdOf(documentId);
             return childDocId(parentDocId, disambiguatedDest.getName());
         }
+        if (adjustBackup && displayName.startsWith(".movetasker.bak.")) {
+            displayName += ".provider";
+            failNextQueryId = childDocId(parentDocIdOf(documentId), displayName);
+        }
         File dest = new File(parent, displayName);
         if (dest.exists()) {
             throw new FileNotFoundException("Target already exists for rename: " + displayName);
@@ -677,6 +683,9 @@ public class TestDocumentsProvider extends DocumentsProvider {
                 }
                 if (extras.containsKey(EXTRA_PARTIAL_ON_READ_PREFIX)) {
                     partialOnReadPrefix = extras.getString(EXTRA_PARTIAL_ON_READ_PREFIX);
+                }
+                if (extras.containsKey(EXTRA_ADJUST_BACKUP)) {
+                    adjustBackup = extras.getBoolean(EXTRA_ADJUST_BACKUP);
                 }
                 if (extras.containsKey(EXTRA_FAIL_NEXT_QUERY_ID)) {
                     failNextQueryId = extras.getString(EXTRA_FAIL_NEXT_QUERY_ID);
@@ -896,6 +905,7 @@ public class TestDocumentsProvider extends DocumentsProvider {
         partialDocIdPrefix = null;
         partialOnReadPrefix = null;
         failNextQueryId = null;
+        adjustBackup = false;
         loadingForever = false;
         loadingOnceThenNotify = false;
         failDeleteDocId = null;

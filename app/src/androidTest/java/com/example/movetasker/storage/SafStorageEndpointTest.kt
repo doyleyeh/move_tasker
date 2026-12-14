@@ -11,6 +11,7 @@ import com.example.movetasker.data.entity.CopiedRecordEntity
 import com.example.movetasker.data.entity.FileTypeFilter
 import com.example.movetasker.data.entity.MoveLogEntity
 import com.example.movetasker.data.entity.MoveStatus
+import com.example.movetasker.data.entity.OverwriteStage
 import com.example.movetasker.data.entity.RuleEntity
 import com.example.movetasker.data.entity.TransferMode
 import com.example.movetasker.data.local.AppDatabase
@@ -1855,6 +1856,146 @@ class SafStorageEndpointTest {
     }
 
     @Test
+    fun journalFailureBeforeEitherRenamePreservesOriginalAndCleansUp() = runBlocking {
+        val name = "original.txt"
+        val original = "old".toByteArray()
+        seedFile(name, original)
+        val source = context.cacheDir.resolve("journal-failure-" + System.nanoTime()).apply { check(mkdir()) }
+        source.resolve(name).writeText("new")
+        val db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java).build()
+        val repo = MoveTaskerRepository(db.ruleDao(), db.moveLogDao(), db.copiedRecordDao())
+        val rule = RuleEntity(id = 1, name = "Backup", sourcePath = source.path, destinationPath = "Cloud",
+            destinationUri = TestDocumentsProvider.ROOT_TREE_URI.toString(),
+            transferMode = TransferMode.COPY, conflictPolicy = ConflictPolicy.OVERWRITE)
+        try {
+            repo.insertRule(rule)
+            for (failAt in 1..2) {
+                var calls = 0
+                val store = object : RuleExecutionStore by repo {
+                    override fun saveOverwriteStage(stage: OverwriteStage) {
+                        if (++calls == failAt) throw IOException("Cannot store recovery record")
+                        repo.saveOverwriteStage(stage)
+                    }
+                }
+                val executor = RuleExecutor(store, { LocalStorageEndpoint(source) to newEndpoint() }, { true })
+                assertEquals(1, executor.executeRule(rule).failed)
+                assertEquals(failAt, calls)
+                assertEquals(if (failAt == 1) 0 else 2, getStats().getInt(TestDocumentsProvider.EXTRA_RENAME_COUNT))
+                assertEquals(listOf(name), listBackingNames())
+                assertArrayEquals(original, backingFileBytes(name))
+                assertTrue(repo.overwriteStages(rule.id).isEmpty())
+            }
+        } finally {
+            db.close()
+            source.deleteRecursively()
+        }
+    }
+
+    @Test
+    @androidx.test.filters.SdkSuppress(minSdkVersion = 29)
+    fun interruptedCopyBackupRemainsDiscoverableAfterRuleDeletion() = checkInterruptedCopy(deleteRule = true)
+
+    @Test
+    @androidx.test.filters.SdkSuppress(minSdkVersion = 29)
+    fun interruptedPartialOverwriteLeavesNoUntrackedBackup() = checkInterruptedCopy()
+
+    @Test
+    @androidx.test.filters.SdkSuppress(minSdkVersion = 29)
+    fun interruptedOverwriteTracksAdjustedProviderName() {
+        callProvider(TestDocumentsProvider.METHOD_CONFIGURE, Bundle().apply {
+            putBoolean(TestDocumentsProvider.EXTRA_ADJUST_BACKUP, true)
+        })
+        checkInterruptedCopy(adjustedName = true)
+    }
+
+    @Test
+    @androidx.test.filters.SdkSuppress(minSdkVersion = 29)
+    fun interruptedOverwriteStillBlocksAfterGainingLocalAccess() = checkInterruptedCopy(changeAccess = true)
+
+    private fun checkInterruptedCopy(
+        deleteRule: Boolean = false, adjustedName: Boolean = false, changeAccess: Boolean = false
+    ) = runBlocking {
+        val name = "shared.txt"
+        val original = "previous version".toByteArray()
+        val replacement = "new version".toByteArray()
+        seedFile("album/$name", original)
+        val docId = getDocIdFor("album/$name")
+        val source = context.cacheDir.resolve("journal-source-" + System.nanoTime())
+        val album = source.resolve("album").apply { check(mkdirs()) }
+        album.resolve(name).writeBytes(replacement)
+        val dbName = "interrupted-copy-" + System.nanoTime() + ".db"
+        fun openDb() = Room.databaseBuilder(context, AppDatabase::class.java, dbName).build()
+        var db = openDb()
+        val rule = RuleEntity(id = 1, name = "Backup", sourcePath = source.path, destinationPath = "Cloud",
+            destinationUri = TestDocumentsProvider.ROOT_TREE_URI.toString(), includeSubfolders = true,
+            transferMode = TransferMode.COPY, conflictPolicy = ConflictPolicy.OVERWRITE)
+        fun repository() = MoveTaskerRepository(db.ruleDao(), db.moveLogDao(), db.copiedRecordDao())
+        try {
+            repository().insertRule(rule)
+            markPartial(docId)
+            val dest = newEndpoint()
+            val stopAfterWrite = object : StorageEndpoint by dest {
+                override val canonicalIdentity = if (changeAccess)
+                    "saf://com.android.externalstorage.documents/primary:Pictures/Out" else dest.canonicalIdentity
+
+                override fun writeFile(relativeDir: String, displayName: String, mimeType: String,
+                    input: InputStream, expectedSize: Long, overwriteExisting: Boolean, verifyAfterWrite: Boolean): WrittenFile {
+                    val result = dest.writeFile(relativeDir, displayName, mimeType, input, expectedSize, overwriteExisting, verifyAfterWrite)
+                    assertNotNull(result.retainedBackup)
+                    throw kotlinx.coroutines.CancellationException("Stopped before committing the pending record")
+                }
+            }
+            try {
+                RuleExecutor(repository(), { LocalStorageEndpoint(source) to stopAfterWrite }, { true }).executeRule(rule)
+                throw AssertionError("The interruption was not reached")
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                assertEquals("Stopped before committing the pending record", e.message)
+            }
+            val backup = listBackingNames("album").single { it.startsWith(BACKUP_FILE_PREFIX) }
+            if (adjustedName) assertTrue(backup.endsWith(".provider"))
+            if (deleteRule) repository().deleteRule(rule)
+            db.close()
+            db = openDb()
+            markPartial(null)
+            val resumed = if (changeAccess) object : StorageEndpoint by newEndpoint() {
+                override val canonicalIdentity = "/storage/emulated/0/Pictures/Out"
+                override val isSafBacked = false
+            } else newEndpoint()
+            val executor = RuleExecutor(repository(), { LocalStorageEndpoint(source) to resumed }, { true })
+            executor.recoverInterruptedMoves { LocalStorageEndpoint(source) }
+            if (!deleteRule) {
+                val retry = executor.executeRule(rule)
+                assertEquals(retry.toString(), 1, retry.failed)
+                assertEquals(0, retry.transferred)
+                assertEquals(2, getStats().getInt(TestDocumentsProvider.EXTRA_RENAME_COUNT))
+                val stage = db.copiedRecordDao().overwriteStages(rule.id).single()
+                assertEquals(backup, stage.backupName)
+                assertEquals(getDocIdFor("album/$backup"), stage.backupDocumentId)
+            }
+            assertArrayEquals(original, backingFileBytes("album/$backup"))
+            assertArrayEquals(replacement, backingFileBytes("album/$name"))
+            assertArrayEquals(replacement, album.resolve(name).readBytes())
+            val warning = db.moveLogDao().getLatestLogForRule(rule.id)
+            assertTrue("The recovery log must include the backup subfolder and filename: $warning",
+                warning?.status == MoveStatus.FAILED && warning.destinationPath.endsWith("album/$backup"))
+            if (!deleteRule) {
+                // Simulate the user rescuing the backup. Only then can the rule run again.
+                val endpoint = newEndpoint()
+                val item = endpoint.findUniqueChild("album", backup)!!
+                val uri = DocumentsContract.buildDocumentUriUsingTree(TestDocumentsProvider.ROOT_TREE_URI, item.nativeRef as String)
+                assertNotNull(DocumentsContract.renameDocument(context.contentResolver, uri, "rescued.txt"))
+                assertEquals(0, executor.executeRule(rule).failed)
+                assertArrayEquals(original, backingFileBytes("album/rescued.txt"))
+            }
+            assertTrue(db.copiedRecordDao().overwriteStages(rule.id).isEmpty())
+        } finally {
+            db.close()
+            context.deleteDatabase(dbName)
+            source.deleteRecursively()
+        }
+    }
+
+    @Test
     @androidx.test.filters.SdkSuppress(minSdkVersion = 29)
     fun partialCopyKeepsPreviousBackupUntilThePublishedBytesAreConfirmed() = runBlocking {
         val name = "cloud.txt"
@@ -1880,6 +2021,7 @@ class SafStorageEndpointTest {
             val first = scan()
             assertEquals(1, first.waitingForDestination)
             assertEquals(0, first.transferred)
+            assertTrue(db.copiedRecordDao().overwriteStages(rule.id).isEmpty())
             val backup = listBackingNames().single { it.startsWith(BACKUP_FILE_PREFIX) }
             assertArrayEquals(before, backingFileBytes(backup))
             db.close()

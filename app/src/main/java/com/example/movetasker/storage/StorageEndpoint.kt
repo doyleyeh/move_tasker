@@ -60,7 +60,15 @@ data class WrittenFile(
 
 data class StagedRestoreResult(val restored: Boolean, val preservedLocation: String?, val lastKnownLocation: String? = null)
 
+/** Synchronous because no provider rename may run ahead of its recovery record. */
+interface OverwriteJournal {
+    fun record(requestedName: String, backupName: String, documentId: String?)
+    fun clear(requestedName: String)
+}
+
 interface StorageEndpoint {
+    fun withOverwriteJournal(journal: OverwriteJournal, write: () -> WrittenFile): WrittenFile = write()
+
     val displayLabel: String
     val canonicalIdentity: String
     val supportsRealtimeWatch: Boolean

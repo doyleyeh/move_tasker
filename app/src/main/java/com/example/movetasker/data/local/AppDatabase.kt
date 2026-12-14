@@ -15,11 +15,12 @@ import com.example.movetasker.data.entity.FileObservation
 import com.example.movetasker.data.entity.MoveDestination
 import com.example.movetasker.data.entity.MoveSourceStage
 import com.example.movetasker.data.entity.MoveLogEntity
+import com.example.movetasker.data.entity.OverwriteStage
 import com.example.movetasker.data.entity.RuleEntity
 
 @Database(
-    entities = [RuleEntity::class, MoveLogEntity::class, CopiedRecordEntity::class, FileObservation::class, MoveDestination::class, MoveSourceStage::class],
-    version = 7,
+    entities = [RuleEntity::class, MoveLogEntity::class, CopiedRecordEntity::class, FileObservation::class, MoveDestination::class, MoveSourceStage::class, OverwriteStage::class],
+    version = 8,
     exportSchema = false
 )
 @TypeConverters(Converters::class)
@@ -121,6 +122,19 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_7_8: Migration = object : Migration(7, 8) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("""
+                    CREATE TABLE overwrite_stages (
+                        ruleId INTEGER NOT NULL, requestedName TEXT NOT NULL, sourcePath TEXT NOT NULL,
+                        destinationIdentity TEXT NOT NULL, relativeDir TEXT NOT NULL, targetName TEXT NOT NULL,
+                        backupPath TEXT NOT NULL, backupName TEXT NOT NULL, backupDocumentId TEXT,
+                        reported INTEGER NOT NULL, PRIMARY KEY(ruleId, requestedName)
+                    )
+                """.trimIndent())
+            }
+        }
+
         @Volatile
         private var INSTANCE: AppDatabase? = null
 
@@ -133,7 +147,7 @@ abstract class AppDatabase : RoomDatabase() {
         private fun buildDatabase(context: Context): AppDatabase {
             migrateLegacyDatabaseIfNeeded(context)
             return Room.databaseBuilder(context, AppDatabase::class.java, DB_NAME)
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8)
                 .build()
         }
 

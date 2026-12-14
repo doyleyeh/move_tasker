@@ -265,6 +265,10 @@ object EndpointResolver {
         return NormalizedLocation.Local(normalizeLocalPath(path))
     }
 
+    // A primary-storage tree may be opened directly after All files access is granted.
+    internal fun sameLocation(first: String, second: String): Boolean =
+        first == second || normalizeIdentity(first) == normalizeIdentity(second)
+
     private fun normalizeIdentity(identity: String): NormalizedLocation {
         if (identity.startsWith("saf://")) {
             val remainder = identity.removePrefix("saf://")

@@ -10,6 +10,7 @@ import com.example.movetasker.data.entity.MoveSourceStage
 import com.example.movetasker.data.entity.MoveLogEntity
 import com.example.movetasker.data.entity.MoveLogWithRule
 import com.example.movetasker.data.entity.MoveStatus
+import com.example.movetasker.data.entity.OverwriteStage
 import com.example.movetasker.data.entity.RuleEntity
 import com.example.movetasker.data.entity.TransferMode
 import com.example.movetasker.util.RuleExecutionStore
@@ -62,7 +63,12 @@ class MoveTaskerRepository(
         sourceKey: String
     ): CopiedRecordEntity? = copiedRecordDao.getRecord(ruleId, sourceKey)
 
-    override suspend fun rulesWithMoveStages() = copiedRecordDao.rulesWithMoveStages()
+    override suspend fun rulesWithPendingRecovery() = copiedRecordDao.rulesWithPendingRecovery()
+    override fun saveOverwriteStage(stage: OverwriteStage) = copiedRecordDao.saveOverwriteStage(stage)
+    override fun finishOverwriteStage(ruleId: Long, name: String) = copiedRecordDao.finishOverwriteStage(ruleId, name)
+    override suspend fun overwriteStages(ruleId: Long) = copiedRecordDao.overwriteStages(ruleId)
+    override suspend fun reportOverwrite(stage: OverwriteStage, retire: Boolean) = copiedRecordDao.reportOverwrite(stage, retire)
+
     override suspend fun moveStages(ruleId: Long) = copiedRecordDao.moveStages(ruleId)
     override suspend fun beginStage(rule: RuleEntity, stage: MoveSourceStage) = copiedRecordDao.beginStage(stage)
     override suspend fun saveStage(stage: MoveSourceStage) = copiedRecordDao.saveStage(stage)

@@ -58,6 +58,7 @@ gradle/                              # Wrapper scripts and properties
 ## Data-Safety Notes
 
 - **Copy with Overwrite:** MoveTasker checks source content even when size and modification time match an earlier backup. A full scan may read those source files again. If a document provider marks the destination incomplete, the result shows that it is waiting. A later scan checks the published copy before counting it as complete. If you delete the rule or change its folders while an overwrite is waiting, check the transfer log for the location of the retained backup.
+- If a **Copy** overwrite stops before MoveTasker can verify the previous version, the rule pauses while its backup remains in place. Check the transfer log for the backup path, enable hidden files, and move the backup to a safe folder before running the rule again.
 - **Interrupted moves:** MoveTasker records a source rename before it happens. When the app restarts, it tries to restore the source under its original name or an available name if another file has taken that name. Check the transfer log if the folder or provider is unavailable. Hidden `.movetasker.del.*` files left by earlier versions have no recovery record. Verify their contents and the destination copy before removing them manually.
 
 - **`.nomedia` protection:** MoveTasker always skips `.nomedia` files in source folders (including under **All** file rules) so Google Photos hiding markers stay intact.

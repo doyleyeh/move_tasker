@@ -9,6 +9,9 @@ import com.example.movetasker.data.entity.CopiedRecordEntity
 import com.example.movetasker.data.entity.MoveLogEntity
 import com.example.movetasker.data.entity.MoveDestination
 import com.example.movetasker.data.entity.MoveSourceStage
+import com.example.movetasker.data.entity.MoveStatus
+import com.example.movetasker.data.entity.TransferMode
+import com.example.movetasker.data.entity.OverwriteStage
 import com.example.movetasker.data.entity.RuleEntity
 
 @Dao
@@ -19,8 +22,37 @@ interface CopiedRecordDao {
         deleteRecord(stage.ruleId, stage.sourceKey)
     }
 
-    @Query("SELECT DISTINCT ruleId FROM move_source_stages")
-    suspend fun rulesWithMoveStages(): List<Long>
+    @Query("SELECT ruleId FROM move_source_stages UNION SELECT ruleId FROM overwrite_stages")
+    suspend fun rulesWithPendingRecovery(): List<Long>
+
+    // Synchronous writes are part of the provider's blocking rename sequence on the IO worker.
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    fun saveOverwriteStage(stage: OverwriteStage)
+
+    @Query("DELETE FROM overwrite_stages WHERE ruleId = :id AND requestedName = :name")
+    fun finishOverwriteStage(id: Long, name: String)
+
+    @Query("SELECT * FROM overwrite_stages WHERE ruleId = :id")
+    suspend fun overwriteStages(id: Long): List<OverwriteStage>
+
+    @Query("UPDATE overwrite_stages SET reported = 1 WHERE ruleId = :id AND requestedName = :name AND reported = 0")
+    suspend fun markReported(id: Long, name: String): Int
+
+    @Transaction
+    suspend fun reportOverwrite(stage: OverwriteStage, retire: Boolean) {
+        if (markReported(stage.ruleId, stage.requestedName) == 1) {
+            insertBackupLog(MoveLogEntity(
+                ruleId = stage.ruleId, timestamp = System.currentTimeMillis(), transferMode = TransferMode.COPY,
+                status = MoveStatus.FAILED, sourcePath = stage.sourcePath, destinationPath = stage.backupPath,
+                errorMessage = stage.warning()
+            ))
+        }
+        if (retire || getRule(stage.ruleId) == null) finishOverwriteStage(stage.ruleId, stage.requestedName)
+    }
+
+    @Query("DELETE FROM overwrite_stages WHERE ruleId = :id AND relativeDir = :dir " +
+        "AND backupName = :name AND backupDocumentId = :documentId")
+    suspend fun handOffBackup(id: Long, dir: String, name: String, documentId: String)
 
     @Query("SELECT * FROM move_source_stages WHERE ruleId = :id")
     suspend fun moveStages(id: Long): List<MoveSourceStage>
@@ -89,6 +121,11 @@ interface CopiedRecordDao {
         rule: RuleEntity, retiredSourceKeys: Set<String>, record: CopiedRecordEntity?,
         confirmedPending: CopiedRecordEntity? = null
     ) {
+        // Commit the pending record (or the detached-rule warning) and retire its journal
+        // entry in one transaction. A failed commit leaves the journal available on restart.
+        if (record?.pendingBackupName != null && record.pendingBackupDocumentId != null) {
+            handOffBackup(rule.id, record.destDir.orEmpty(), record.pendingBackupName, record.pendingBackupDocumentId)
+        }
         // A transfer can finish after the user has changed the rule's folders or deleted it.
         if (getRule(rule.id)?.hasSameFoldersAs(rule) != true) {
             record?.retainedBackupLog(rule)?.let { insertBackupLog(it) }

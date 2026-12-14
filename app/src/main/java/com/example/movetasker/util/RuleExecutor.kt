@@ -9,11 +9,13 @@ import com.example.movetasker.data.entity.MoveDestination
 import com.example.movetasker.data.entity.MoveSourceStage
 import com.example.movetasker.data.entity.MoveLogEntity
 import com.example.movetasker.data.entity.MoveStatus
+import com.example.movetasker.data.entity.OverwriteStage
 import com.example.movetasker.data.entity.RuleEntity
 import com.example.movetasker.data.entity.TransferMode
 import com.example.movetasker.storage.ConflictNameGenerator
 import com.example.movetasker.storage.DeleteStageResult
 import com.example.movetasker.storage.EndpointResolver
+import com.example.movetasker.storage.OverwriteJournal
 import com.example.movetasker.storage.SafStorageEndpoint
 import com.example.movetasker.storage.SafeDeleteResult
 import com.example.movetasker.storage.StagedRestoreResult
@@ -41,7 +43,12 @@ import kotlin.coroutines.coroutineContext
 class RuleChangedException : IllegalStateException("Rule settings changed or the rule was deleted. Run the updated rule to continue.")
 
 interface RuleExecutionStore {
-    suspend fun rulesWithMoveStages(): List<Long> = emptyList()
+    suspend fun rulesWithPendingRecovery(): List<Long> = emptyList()
+    fun saveOverwriteStage(stage: OverwriteStage) {}
+    fun finishOverwriteStage(ruleId: Long, name: String) {}
+    suspend fun overwriteStages(ruleId: Long): List<OverwriteStage> = emptyList()
+    suspend fun reportOverwrite(stage: OverwriteStage, retire: Boolean = false) {}
+
     suspend fun moveStages(ruleId: Long): List<MoveSourceStage> = emptyList()
     suspend fun beginStage(rule: RuleEntity, stage: MoveSourceStage) {
         saveStage(stage)
@@ -171,13 +178,44 @@ class RuleExecutor(
     private val ruleMutexes = ConcurrentHashMap<Long, Mutex>()
 
     suspend fun recoverInterruptedMoves(resolveSource: (RuleEntity) -> StorageEndpoint) {
-        for (ruleId in store.rulesWithMoveStages()) {
+        for (ruleId in store.rulesWithPendingRecovery()) {
             ruleMutexes.computeIfAbsent(ruleId) { Mutex() }.withLock {
+                // The original rule or its provider grant may already be gone.
+                for (stage in store.overwriteStages(ruleId)) store.reportOverwrite(stage)
                 for (stage in store.moveStages(ruleId)) {
                     recoverStage(stage) { resolveSource(stage.sourceRule()) }
                 }
             }
         }
+    }
+
+    private suspend fun checkInterruptedOverwrite(stage: OverwriteStage, dest: StorageEndpoint): String? {
+        if (!EndpointResolver.sameLocation(stage.destinationIdentity, dest.canonicalIdentity)) {
+            store.reportOverwrite(stage, retire = true)
+            return null
+        }
+        // A pre-commit backup has no trusted digest. Names and IDs can both be reused,
+        // so they can point the user to a file but never authorize an automatic deletion.
+        val backup = try {
+            dest.findUniqueChild(stage.relativeDir, stage.backupName) ?: stage.backupDocumentId?.let { id ->
+                dest.listChildren(stage.relativeDir).firstOrNull { it.nativeRef == id && it.name != stage.targetName }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            store.reportOverwrite(stage)
+            return stage.warning()
+        }
+        if (backup == null) {
+            store.reportOverwrite(stage, retire = true)
+            return null
+        }
+        val current = if (backup.name == stage.backupName) stage else {
+            val path = dest.displayPathFor(joinRelative(stage.relativeDir, backup.name))
+            stage.copy(backupName = backup.name, backupPath = path, reported = false).also(store::saveOverwriteStage)
+        }
+        store.reportOverwrite(current)
+        return current.warning()
     }
 
     private suspend fun recoverStage(stage: MoveSourceStage, resolve: () -> StorageEndpoint): String? {
@@ -348,6 +386,11 @@ class RuleExecutor(
             val errorMsg = formatException(e)
             recordRuleLevelError(rule, source.displayLabel, dest.displayLabel, errorMsg)
             return RuleRunResult(transferred = 0, skipped = 0, failed = 0, error = errorMsg)
+        }
+
+        for (stage in store.overwriteStages(rule.id)) {
+            val warning = checkInterruptedOverwrite(stage, dest)
+            if (warning != null) return RuleRunResult(0, 0, 1, error = warning)
         }
 
         for (stage in store.moveStages(rule.id)) {
@@ -944,7 +987,7 @@ class RuleExecutor(
             if (!isPathCurrent(item.relativePath)) return FileOutcome.SKIPPED
             val written = source.openInputStream(item).use { rawInput ->
                 val input = if (copyDigest != null) DigestInputStream(rawInput, copyDigest) else rawInput
-                dest.writeFile(
+                fun write() = dest.writeFile(
                     relativeDir = relativeDir,
                     displayName = targetName,
                     mimeType = mimeType,
@@ -953,6 +996,21 @@ class RuleExecutor(
                     overwriteExisting = overwriteExisting,
                     verifyAfterWrite = (rule.transferMode == TransferMode.MOVE)
                 )
+                if (overwriteExisting && dest.isSafBacked && rule.transferMode == TransferMode.COPY) {
+                    val journal = object : OverwriteJournal {
+                        override fun record(requestedName: String, backupName: String, documentId: String?) {
+                            store.saveOverwriteStage(OverwriteStage(
+                                ruleId = rule.id, requestedName = requestedName, sourcePath = sourceDisplayPath,
+                                destinationIdentity = dest.canonicalIdentity, relativeDir = relativeDir, targetName = targetName,
+                                backupPath = dest.displayPathFor(joinRelative(relativeDir, backupName)),
+                                backupName = backupName, backupDocumentId = documentId
+                            ))
+                        }
+
+                        override fun clear(requestedName: String) = store.finishOverwriteStage(rule.id, requestedName)
+                    }
+                    dest.withOverwriteJournal(journal, ::write)
+                } else write()
             }
 
             if (item.size >= 0L && written.bytesWritten != item.size) {

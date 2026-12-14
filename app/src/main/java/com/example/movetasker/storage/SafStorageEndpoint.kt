@@ -41,6 +41,19 @@ class SafStorageEndpoint(
     private val stagedLocations = mutableMapOf<String, String>()
     private val dirChildrenByDocId: MutableMap<String, MutableList<StorageItem>> = mutableMapOf()
 
+    // Like the directory cache, this is scoped to the endpoint of a single rule run.
+    private var overwriteJournal: OverwriteJournal? = null
+
+    override fun withOverwriteJournal(journal: OverwriteJournal, write: () -> WrittenFile): WrittenFile {
+        check(overwriteJournal == null)
+        overwriteJournal = journal
+        return try {
+            write()
+        } finally {
+            overwriteJournal = null
+        }
+    }
+
     internal val safAuthority: String get() = treeUri.authority.orEmpty()
     internal val safRootDocId: String get() = rootDocId
 
@@ -412,6 +425,13 @@ class SafStorageEndpoint(
 
         // 2. Move the existing document aside to a bounded-length backup name before publishing.
         val backupName = buildSafeStagedName(BACKUP_FILE_PREFIX, displayName)
+        val journal = overwriteJournal
+        try {
+            journal?.record(backupName, backupName, null)
+        } catch (failure: Throwable) {
+            deleteQuietly(tempUri)
+            throw failure
+        }
         val backupUri = try {
             renameDocument(existingUri, backupName)
         } catch (ce: CancellationException) {
@@ -425,35 +445,52 @@ class SafStorageEndpoint(
             throw se
         } catch (e: Exception) {
             deleteQuietly(tempUri)
-            throw IOException(
-                "SAF provider does not support safe overwrite (rename failed) for '$displayName'; existing file preserved",
-                e
-            )
+            // Some providers throw after performing the rename. Only clear a journal
+            // when the original is still public and the requested backup is absent.
+            if (journal != null && queryActualDisplayName(existingUri) == displayName &&
+                queryChildNameExistsFresh(parentDocId, backupName, normalizedDir) == false) {
+                journal.clear(backupName)
+            }
+            throw IOException("SAF provider could not safely rename '$displayName' for overwrite", e)
         }
-        val actualBackupName = queryActualDisplayName(backupUri) ?: backupName
-        val backupDisplayPath = displayPathFor(joinRelativePath(normalizedDir, actualBackupName))
+        val backupId = DocumentsContract.getDocumentId(backupUri)
+        // A provider can adjust the requested name and briefly fail the metadata query.
+        // Reconcile by the returned ID in a fresh listing before publishing the replacement.
+        var actualBackupName = queryActualDisplayName(backupUri)
+
+        fun rollback(): RestoreResult {
+            val result = restoreBackup(backupUri, actualBackupName ?: backupName, displayName, normalizedDir, childrenList, existing)
+            deleteQuietly(tempUri)
+            if (result.restored) journal?.clear(backupName)
+            else if (result.otherName != null) journal?.record(backupName, result.otherName, result.documentId)
+            return result
+        }
 
         // 3. Publish the verified temp document under the target name; roll back backup on failure.
         val finalUri = try {
+            if (journal != null) {
+                if (actualBackupName == null) {
+                    journal.record(backupName, backupName, backupId)
+                    dirChildrenByDocId.remove(parentDocId)
+                    try {
+                        actualBackupName = loadChildrenByDocId(normalizedDir, parentDocId)
+                            .singleOrNull { it.nativeRef == backupId }?.name
+                            ?: throw IOException("Provider could not confirm the backup name for '$backupUri'")
+                    } finally {
+                        dirChildrenByDocId.remove(parentDocId)
+                    }
+                }
+                journal.record(backupName, actualBackupName, backupId)
+            }
             renameDocument(tempUri, displayName)
         } catch (ce: CancellationException) {
-            restoreBackup(backupUri, actualBackupName, displayName, normalizedDir, childrenList, existing)
-            deleteQuietly(tempUri)
+            rollback()
             throw ce
         } catch (err: Error) {
-            restoreBackup(backupUri, actualBackupName, displayName, normalizedDir, childrenList, existing)
-            deleteQuietly(tempUri)
+            rollback()
             throw err
         } catch (se: SecurityException) {
-            val restoreResult = restoreBackup(
-                backupUri = backupUri,
-                backupDisplayName = actualBackupName,
-                originalDisplayName = displayName,
-                normalizedDir = normalizedDir,
-                childrenList = childrenList,
-                originalItem = existing
-            )
-            deleteQuietly(tempUri)
+            val restoreResult = rollback()
             if (restoreResult.restored) {
                 throw se
             }
@@ -462,15 +499,7 @@ class SafStorageEndpoint(
                 se
             )
         } catch (e: Exception) {
-            val restoreResult = restoreBackup(
-                backupUri = backupUri,
-                backupDisplayName = actualBackupName,
-                originalDisplayName = displayName,
-                normalizedDir = normalizedDir,
-                childrenList = childrenList,
-                originalItem = existing
-            )
-            deleteQuietly(tempUri)
+            val restoreResult = rollback()
             if (restoreResult.restored) {
                 throw IOException(
                     "Failed to publish replacement SAF document '$displayName'; original file restored",
@@ -483,6 +512,9 @@ class SafStorageEndpoint(
                 )
             }
         }
+
+        val publishedBackupName = actualBackupName ?: backupName
+        val backupDisplayPath = displayPathFor(joinRelativePath(normalizedDir, publishedBackupName))
 
         // Invalidate the old public name as soon as publication succeeds.
         dirChildrenByDocId.remove(parentDocId)
@@ -501,13 +533,13 @@ class SafStorageEndpoint(
             } catch (ce: CancellationException) {
                 val targetMissing = queryChildNameExistsFresh(parentDocId, displayName, normalizedDir) == false
                 if (targetMissing) {
-                    restoreBackup(backupUri, actualBackupName, displayName, normalizedDir, childrenList, existing)
+                    restoreBackup(backupUri, publishedBackupName, displayName, normalizedDir, childrenList, existing)
                 }
                 throw ce
             } catch (err: Error) {
                 val targetMissing = queryChildNameExistsFresh(parentDocId, displayName, normalizedDir) == false
                 if (targetMissing) {
-                    restoreBackup(backupUri, actualBackupName, displayName, normalizedDir, childrenList, existing)
+                    restoreBackup(backupUri, publishedBackupName, displayName, normalizedDir, childrenList, existing)
                 }
                 throw err
             } catch (se: SecurityException) {
@@ -521,7 +553,7 @@ class SafStorageEndpoint(
                 if (targetMissing) {
                     val restoreResult = restoreBackup(
                         backupUri = backupUri,
-                        backupDisplayName = actualBackupName,
+                        backupDisplayName = publishedBackupName,
                         originalDisplayName = displayName,
                         normalizedDir = normalizedDir,
                         childrenList = childrenList,
@@ -566,12 +598,16 @@ class SafStorageEndpoint(
         // Keep the old version until the executor has verified the completed public copy.
         val retainedBackup = if (publishedInfo.isPartial) {
             existing.copy(
-                name = actualBackupName,
-                relativePath = joinRelativePath(normalizedDir, actualBackupName),
-                nativeRef = DocumentsContract.getDocumentId(backupUri)
+                name = publishedBackupName,
+                relativePath = joinRelativePath(normalizedDir, publishedBackupName),
+                nativeRef = backupId
             )
         } else {
-            deleteQuietly(backupUri)
+            if (deleteQuietly(backupUri)) {
+                journal?.clear(backupName)
+            } else if (journal != null) {
+                throw IOException("Could not remove previous version at '$backupDisplayPath'. Check it before retrying.")
+            }
             null
         }
 
@@ -1338,7 +1374,9 @@ class SafStorageEndpoint(
 
     private data class RestoreResult(
         val restored: Boolean,
-        val preservedDisplayPath: String
+        val preservedDisplayPath: String,
+        val otherName: String? = null,
+        val documentId: String? = null
     )
 
     private fun renameDocument(docUri: Uri, newDisplayName: String): Uri {
@@ -1389,7 +1427,8 @@ class SafStorageEndpoint(
                 } else {
                     restoredUri.toString()
                 }
-                RestoreResult(restored = false, preservedDisplayPath = preservedPath)
+                RestoreResult(restored = false, preservedDisplayPath = preservedPath,
+                    otherName = actualRestoredName, documentId = DocumentsContract.getDocumentId(restoredUri))
             }
         } catch (_: Exception) {
             childrenList.removeAll { it.nativeRef == originalDocId }
@@ -1485,12 +1524,10 @@ class SafStorageEndpoint(
         }
     }
 
-    private fun deleteQuietly(docUri: Uri) {
-        try {
-            DocumentsContract.deleteDocument(contentResolver, docUri)
-        } catch (_: Exception) {
-            // Best-effort cleanup of partial document
-        }
+    private fun deleteQuietly(docUri: Uri): Boolean = try {
+        DocumentsContract.deleteDocument(contentResolver, docUri)
+    } catch (_: Exception) {
+        false
     }
 
     companion object {
