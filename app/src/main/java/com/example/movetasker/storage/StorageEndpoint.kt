@@ -1,6 +1,7 @@
 package com.example.movetasker.storage
 
 import java.io.File
+import java.io.IOException
 import java.io.InputStream
 import java.util.UUID
 
@@ -36,15 +37,25 @@ data class StorageItem(
     val lastModified: Long,
     val mimeType: String?,
     val nativeRef: Any,
-    val parentDocumentId: String? = null
-)
+    val parentDocumentId: String? = null,
+    val isPartial: Boolean = false
+) {
+    fun requireComplete() {
+        if (isPartial) throw IOException("Document provider marked '$name' incomplete")
+    }
+}
+
+internal fun StorageEndpoint.requireCurrentItem(item: StorageItem): StorageItem =
+    statFile(item) ?: throw IOException("Could not recheck document '${item.name}'")
 
 data class WrittenFile(
     val displayName: String,
     val relativePath: String,
     val displayPath: String,
     val bytesWritten: Long,
-    val contentVerified: Boolean = false
+    val contentVerified: Boolean = false,
+    val isPartial: Boolean? = null,
+    val retainedBackup: StorageItem? = null
 )
 
 data class StagedRestoreResult(val restored: Boolean, val preservedLocation: String?, val lastKnownLocation: String? = null)
@@ -64,7 +75,7 @@ interface StorageEndpoint {
     fun findChild(relativeDir: String, displayName: String): StorageItem?
     fun findUniqueChild(relativeDir: String, displayName: String): StorageItem? = findChild(relativeDir, displayName)
     fun statFile(item: StorageItem): StorageItem? = findChild(parentRelativePath(item.relativePath), item.name)
-    fun stageForSafeDelete(item: StorageItem): DeleteStageResult = DeleteStageResult.Unsupported
+    fun stageForSafeDelete(item: StorageItem, stagedName: String = buildSafeStagedName(DELETE_STAGING_PREFIX, item.name)): DeleteStageResult = DeleteStageResult.Unsupported
     fun restoreStagedDelete(stagedItem: StorageItem, originalItem: StorageItem): Boolean = false
     fun restoreStagedDeleteWithLocation(stagedItem: StorageItem, originalItem: StorageItem): StagedRestoreResult {
         if (restoreStagedDelete(stagedItem, originalItem)) {
@@ -116,18 +127,18 @@ interface StorageEndpoint {
      */
     fun isCaseInsensitive(relativeDir: String = ""): Boolean = false
 
-    fun collisionKey(name: String, relativeDir: String = ""): String {
-        if (!isCaseInsensitive(relativeDir)) return name
-        // Use one simple case fold for lookups and reservations, including σ/ς and
-        // supplementary characters. Lowercasing the whole string is context-sensitive.
-        return buildString(name.length) {
-            var offset = 0
-            while (offset < name.length) {
-                val codePoint = name.codePointAt(offset)
-                appendCodePoint(Character.toLowerCase(Character.toUpperCase(codePoint)))
-                offset += Character.charCount(codePoint)
-            }
-        }
+    fun collisionKey(name: String, relativeDir: String = ""): String =
+        if (isCaseInsensitive(relativeDir)) caseFoldStorageName(name) else name
+}
+
+// Use one simple case fold for lookups and reservations, including σ/ς and supplementary
+// characters. Lowercasing the whole string is context-sensitive.
+internal fun caseFoldStorageName(name: String): String = buildString(name.length) {
+    var offset = 0
+    while (offset < name.length) {
+        val codePoint = name.codePointAt(offset)
+        appendCodePoint(Character.toLowerCase(Character.toUpperCase(codePoint)))
+        offset += Character.charCount(codePoint)
     }
 }
 

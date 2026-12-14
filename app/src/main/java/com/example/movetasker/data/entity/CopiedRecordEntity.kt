@@ -25,5 +25,20 @@ data class CopiedRecordEntity(
     val copiedAt: Long,
     val destName: String? = null,
     val transferMode: TransferMode = TransferMode.COPY,
-    val destDir: String? = null
-)
+    val destDir: String? = null,
+    val pendingBackupName: String? = null,
+    val pendingBackupDocumentId: String? = null,
+    val pendingBackupSha256: String? = null
+) {
+    fun retainedBackupLog(rule: RuleEntity): MoveLogEntity? {
+        val backup = pendingBackupName ?: return null
+        val destination = rule.destinationPath.ifBlank { rule.destinationUri.orEmpty() }.trimEnd('/')
+        val location = listOfNotNull(destination, destDir?.takeIf { it.isNotEmpty() }, backup).joinToString("/")
+        return MoveLogEntity(
+            ruleId = rule.id, timestamp = System.currentTimeMillis(), transferMode = TransferMode.COPY,
+            status = MoveStatus.FAILED, sourcePath = rule.sourcePath.ifBlank { rule.sourceUri.orEmpty() },
+            destinationPath = location,
+            errorMessage = "Rule '${rule.name}' stopped tracking this pending copy. Check the previous version at '$location'."
+        )
+    }
+}

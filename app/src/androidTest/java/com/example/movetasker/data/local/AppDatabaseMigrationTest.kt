@@ -6,17 +6,23 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.example.movetasker.data.entity.ConflictPolicy
 import com.example.movetasker.data.entity.CopiedRecordEntity
+import com.example.movetasker.data.entity.FileObservation
 import com.example.movetasker.data.entity.FileTypeFilter
+import com.example.movetasker.data.entity.MoveDestination
 import com.example.movetasker.data.entity.MoveLogEntity
 import com.example.movetasker.data.entity.MoveStatus
 import com.example.movetasker.data.entity.RuleEntity
 import com.example.movetasker.data.entity.TransferMode
 import com.example.movetasker.data.repository.MoveTaskerRepository
 import com.example.movetasker.storage.LocalStorageEndpoint
+import com.example.movetasker.storage.StorageEndpoint
+import com.example.movetasker.storage.WrittenFile
 import com.example.movetasker.util.RuleExecutionStore
 import com.example.movetasker.util.RuleExecutor
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -29,6 +35,257 @@ import java.io.File
 
 @RunWith(AndroidJUnit4::class)
 class AppDatabaseMigrationTest {
+
+    @Test
+    fun reusingDestinationRecordsBackupsOfRetiredAndReplacedOwners() = runTest {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java).build()
+        try {
+            val rule = RuleEntity(id = 1, name = "Cloud", sourcePath = "/from", destinationPath = "/cloud")
+            db.ruleDao().insertRule(rule)
+            val dao = db.copiedRecordDao()
+            val pending = CopiedRecordEntity(rule.id, "first-id", -2L, -1L, 1L, "item.txt", destDir = "folder",
+                pendingBackupName = ".movetasker.bak.first", pendingBackupDocumentId = "backup-1")
+            dao.upsert(pending)
+            val next = pending.copy(sourceKey = "next-id", pendingBackupName = ".movetasker.bak.next",
+                pendingBackupDocumentId = "backup-2")
+            // A different source document reclaimed a vacated public filename.
+            dao.replaceRecords(rule, setOf(pending.sourceKey), next)
+            assertNull(dao.getRecord(rule.id, pending.sourceKey))
+            assertEquals("/cloud/folder/.movetasker.bak.first", db.moveLogDao().getLatestLogForRule(rule.id)?.destinationPath)
+
+            // A later write for the same source can replace its private backup, too.
+            val replacement = next.copy(pendingBackupName = ".movetasker.bak.other", pendingBackupDocumentId = "backup-3")
+            dao.replaceRecords(rule, emptySet(), replacement)
+            assertEquals("/cloud/folder/.movetasker.bak.next", db.moveLogDao().getLatestLogForRule(rule.id)?.destinationPath)
+            assertEquals(replacement, dao.getRecord(rule.id, replacement.sourceKey))
+            // Keeping the same backup receipt and confirming its verified deletion are both quiet.
+            val updated = replacement.copy(copiedAt = 2L)
+            dao.replaceRecords(rule, emptySet(), updated)
+            val confirmed = updated.copy(fileSize = 5L, pendingBackupName = null, pendingBackupDocumentId = null)
+            dao.replaceRecords(rule, emptySet(), confirmed, confirmedPending = updated)
+            assertEquals(2, db.moveLogDao().getRecentLogs(10).first().size)
+            assertEquals(confirmed, dao.getRecord(rule.id, confirmed.sourceKey))
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun replacingOrDeletingRulePreservesPendingBackupLocationsInLogs() = runTest {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java).build()
+        try {
+            val repo = MoveTaskerRepository(db.ruleDao(), db.moveLogDao(), db.copiedRecordDao())
+            val rule = RuleEntity(id = 1, name = "Cloud", sourcePath = "/from", destinationPath = "/cloud",
+                transferMode = TransferMode.COPY)
+            val pending = CopiedRecordEntity(rule.id, "item.txt", -2L, -1L, 1L, "item.txt",
+                destDir = "folder", pendingBackupName = ".movetasker.bak.unique")
+            db.ruleDao().insertRule(rule)
+            db.copiedRecordDao().upsert(pending)
+            repo.updateRule(rule.copy(destinationPath = "/other"))
+            assertEquals("/cloud/folder/.movetasker.bak.unique", repo.getLatestLogForRule(rule.id)?.destinationPath)
+            val edited = rule.copy(destinationPath = "/other")
+            db.copiedRecordDao().upsert(pending)
+            repo.deleteRule(edited)
+            assertEquals("/other/folder/.movetasker.bak.unique", repo.getLatestLogForRule(rule.id)?.destinationPath)
+            // A provider reply can also arrive after the rule has been deleted.
+            db.copiedRecordDao().replaceRecords(edited, emptySet(), pending.copy(pendingBackupName = ".movetasker.bak.late"))
+            assertEquals("/other/folder/.movetasker.bak.late", repo.getLatestLogForRule(rule.id)?.destinationPath)
+            assertTrue(repo.getCopiedRecordsForRule(rule.id).isEmpty())
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun completedMoveOwnersKeepPastNamesAndFollowTheRuleFolders() = runTest {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java).build()
+        try {
+            val store = MoveTaskerRepository(db.ruleDao(), db.moveLogDao(), db.copiedRecordDao())
+            val rule = RuleEntity(id = 1, name = "Move", sourcePath = "one", destinationPath = "two")
+            store.insertRule(rule)
+            val first = MoveDestination(rule.id, "", "a.jpg", "A.jpg", "A.jpg")
+            val second = first.copy(nameKey = "a (1).jpg", displayName = "A (1).jpg")
+            assertTrue(store.updateMoveDestination(rule, first, first))
+            assertTrue(store.updateMoveDestination(rule, second, second))
+            assertEquals(first, store.moveDestination(rule.id, "", "a.jpg"))
+            assertEquals(second.displayName, store.lastMovedName(rule.id, "A.jpg"))
+            assertNull(store.lastMovedName(rule.id, "a.jpg"))
+            assertNull(store.getCopiedRecord(rule.id, "A.jpg"))
+
+            val edited = rule.copy(destinationPath = "three")
+            store.updateRule(edited)
+            assertFalse(store.updateMoveDestination(rule, first, first))
+            assertNull(store.moveDestination(rule.id, "", "a.jpg"))
+            assertTrue(store.updateMoveDestination(edited, first, first))
+            store.deleteRule(edited)
+            assertNull(store.lastMovedName(rule.id, "A.jpg"))
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun editingDisablingAndDeletingRulesClearTheirStableFileObservations() = runTest {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java).build()
+        val store = MoveTaskerRepository(db.ruleDao(), db.moveLogDao(), db.copiedRecordDao())
+        val original = RuleEntity(id = 1, name = "Original", sourcePath = "one", destinationPath = "two",
+            waitForStableFiles = true)
+        val entry = FileObservation(original.id, "file", 0, 100, 1_000)
+        try {
+            store.insertRule(original)
+            store.applyFileObservations(original, listOf(entry), emptyList())
+            val edited = original.copy(sourcePath = "three")
+            store.updateRule(edited)
+            store.applyFileObservations(original, listOf(entry), emptyList())
+            assertTrue(store.fileObservations(edited.id, null).isEmpty())
+            store.applyFileObservations(edited, listOf(entry), emptyList())
+            store.setRuleEnabled(edited.id, false)
+            store.applyFileObservations(edited, listOf(entry), emptyList())
+            assertTrue(store.fileObservations(edited.id, null).isEmpty())
+            store.setRuleEnabled(edited.id, true)
+            store.applyFileObservations(edited, listOf(entry), emptyList())
+            store.updateRule(edited.copy(waitForStableFiles = false))
+            assertTrue(store.fileObservations(edited.id, null).isEmpty())
+            store.updateRule(edited)
+            store.applyFileObservations(edited, listOf(entry), emptyList())
+            assertEquals(listOf(entry), store.fileObservations(edited.id, null))
+            store.deleteRule(edited)
+            assertTrue(store.fileObservations(edited.id, null).isEmpty())
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun stableCopyUsesElapsedTimeWhileCopiedAtUsesWallTime() = runTest {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val folders = context.cacheDir.resolve("stable-clock-${System.nanoTime()}").apply { check(mkdir()) }
+        val db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java).build()
+        try {
+            val src = folders.resolve("source").apply { check(mkdir()) }
+            val dest = folders.resolve("dest").apply { check(mkdir()) }
+            val file = src.resolve("clock.txt").apply { writeText("data") }
+            val rule = RuleEntity(id = 1, name = "Clocks", sourcePath = src.path, destinationPath = dest.path,
+                transferMode = TransferMode.COPY, waitForStableFiles = true)
+            val store = MoveTaskerRepository(db.ruleDao(), db.moveLogDao(), db.copiedRecordDao())
+            store.insertRule(rule)
+            var wall = 1_700_000_000_000L
+            var elapsed = 90_000L
+            val executor = RuleExecutor(store, { LocalStorageEndpoint(src) to LocalStorageEndpoint(dest) },
+                { true }, nowMillis = { wall }, elapsedRealtimeMillis = { elapsed })
+            assertEquals(1, executor.executeRule(rule).waitingForStability)
+            wall += 86_400_000L
+            elapsed++
+            assertEquals(1, executor.executeRule(rule).waitingForStability)
+            // A reboot puts elapsed realtime below the first observation.
+            elapsed = 2_000L
+            assertEquals(1, executor.executeRule(rule).waitingForStability)
+            assertEquals(elapsed, store.fileObservations(rule.id, null).single().unchangedSince)
+            elapsed += 59_999L
+            wall -= 2 * 86_400_000L
+            assertEquals(1, executor.executeRule(rule).waitingForStability)
+            assertFalse(dest.resolve(file.name).exists())
+            elapsed++
+            assertEquals(1, executor.executeRule(rule).transferred)
+            assertEquals(wall, store.getCopiedRecord(rule.id, file.name)?.copiedAt)
+            assertEquals("data", dest.resolve(file.name).readText())
+        } finally {
+            db.close()
+            folders.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun stableLocalMoveRechecksEachFileAfterEarlierTransfersAndPrunesMissingFiles() = runTest {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val folders = context.cacheDir.resolve("stable-local-${System.nanoTime()}").apply { check(mkdir()) }
+        val db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java).build()
+        val store = MoveTaskerRepository(db.ruleDao(), db.moveLogDao(), db.copiedRecordDao())
+        try {
+            val src = folders.resolve("source").apply { check(mkdir()) }
+            val dest = folders.resolve("dest").apply { check(mkdir()) }
+            src.resolve("a.bin").writeText("one")
+            val second = src.resolve("b.bin").apply { writeText("two") }
+            val vanished = src.resolve("c.bin").apply { writeText("three") }
+            val rule = RuleEntity(id = 1, name = "Move", sourcePath = src.path, destinationPath = dest.path,
+                waitForStableFiles = true)
+            store.insertRule(rule)
+            val destination = LocalStorageEndpoint(dest)
+            val source = LocalStorageEndpoint(src)
+            val changingDestination = object : StorageEndpoint by destination {
+                override fun tryFastLocalMove(sourceFile: File, relativeDir: String, targetName: String): WrittenFile? {
+                    val moved = destination.tryFastLocalMove(sourceFile, relativeDir, targetName)
+                    if (targetName == "a.bin") second.appendText(" updated")
+                    return moved
+                }
+            }
+            var clock = 20_000L
+            val executor = RuleExecutor(store, { source to changingDestination }, { true }, elapsedRealtimeMillis = { clock })
+            assertEquals(3, executor.executeRule(rule).waitingForStability)
+            assertTrue(vanished.delete())
+            assertEquals(1, executor.executeObservedFiles(rule, source.canonicalIdentity, setOf(second.name)).waitingForStability)
+            assertEquals(3, store.fileObservations(rule.id, null).size)
+            clock += 60_000
+            val next = executor.executeRule(rule)
+            assertNull(next.error)
+            assertEquals(1, next.transferred)
+            assertEquals(1, next.waitingForStability)
+            assertEquals("two updated", second.readText())
+            assertFalse(dest.resolve(second.name).exists())
+            assertEquals(listOf(second.name), store.fileObservations(rule.id, null).map { it.sourceKey })
+            clock += 60_000
+            assertEquals(1, executor.executeRule(rule).transferred)
+            assertEquals("two updated", dest.resolve(second.name).readText())
+            assertTrue(store.fileObservations(rule.id, null).isEmpty())
+        } finally {
+            db.close()
+            folders.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun interruptedMoveCannotQualifyReplacementWithIdenticalMetadata() = runTest {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val folders = context.cacheDir.resolve("stable-cancel-${System.nanoTime()}").apply { check(mkdir()) }
+        val db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java).build()
+        val store = MoveTaskerRepository(db.ruleDao(), db.moveLogDao(), db.copiedRecordDao())
+        try {
+            val src = folders.resolve("source").apply { check(mkdir()) }
+            val dest = folders.resolve("dest").apply { check(mkdir()) }
+            val file = src.resolve("photo.txt").apply { writeText("old") }
+            val modified = file.lastModified()
+            val rule = RuleEntity(id = 1, name = "Move", sourcePath = src.path, destinationPath = dest.path,
+                waitForStableFiles = true)
+            store.insertRule(rule)
+            val destination = LocalStorageEndpoint(dest)
+            val interrupted = object : StorageEndpoint by destination {
+                override fun tryFastLocalMove(sourceFile: File, relativeDir: String, targetName: String): WrittenFile? {
+                    checkNotNull(destination.tryFastLocalMove(sourceFile, relativeDir, targetName))
+                    throw CancellationException("Interrupted after rename")
+                }
+            }
+            var clock = 20_000L
+            val executor = RuleExecutor(store, { LocalStorageEndpoint(src) to interrupted }, { true }, elapsedRealtimeMillis = { clock })
+            assertEquals(1, executor.executeRule(rule).waitingForStability)
+            clock += 60_000
+            val cancellation = runCatching { executor.executeRule(rule) }.exceptionOrNull()
+            assertTrue(cancellation is CancellationException)
+            assertEquals("old", dest.resolve(file.name).readText())
+            assertFalse(file.exists())
+            assertTrue(store.fileObservations(rule.id, null).isEmpty())
+            file.writeText("new")
+            assertTrue(file.setLastModified(modified))
+            assertEquals(1, executor.executeRule(rule).waitingForStability)
+            assertEquals("new", file.readText())
+        } finally {
+            db.close()
+            folders.deleteRecursively()
+        }
+    }
 
     @Test
     fun endpointEditInvalidatesOldClaimsAndRejectsRecordsFromAnInFlightCopy() = runTest {
@@ -52,11 +309,12 @@ class AppDatabaseMigrationTest {
             val allowOldClaim = CompletableDeferred<Unit>()
             val pausingStore = object : RuleExecutionStore by store {
                 override suspend fun replaceCopiedRecords(
-                    rule: RuleEntity, retiredSourceKeys: Set<String>, record: CopiedRecordEntity?
+                    rule: RuleEntity, retiredSourceKeys: Set<String>, record: CopiedRecordEntity?,
+                    confirmedPending: CopiedRecordEntity?
                 ) {
                     destinationPublished.complete(Unit)
                     allowOldClaim.await()
-                    store.replaceCopiedRecords(rule, retiredSourceKeys, record)
+                    store.replaceCopiedRecords(rule, retiredSourceKeys, record, confirmedPending)
                 }
             }
             val executor = RuleExecutor(pausingStore, {
@@ -144,7 +402,8 @@ class AppDatabaseMigrationTest {
                     AppDatabase.MIGRATION_1_2,
                     AppDatabase.MIGRATION_2_3,
                     AppDatabase.MIGRATION_3_4,
-                    AppDatabase.MIGRATION_4_5
+                    AppDatabase.MIGRATION_4_5,
+                    AppDatabase.MIGRATION_5_6, AppDatabase.MIGRATION_6_7
                 )
                 .build()
 
@@ -166,6 +425,7 @@ class AppDatabaseMigrationTest {
             assertEquals(TransferMode.MOVE, migratedRule.transferMode)
             assertFalse(migratedRule.includeSubfolders)
             assertEquals(ConflictPolicy.OVERWRITE, migratedRule.conflictPolicy)
+            assertFalse(migratedRule.waitForStableFiles)
             assertFalse(migratedRule.wifiOnly)
             assertFalse(migratedRule.isSafCapable())
 
@@ -349,7 +609,8 @@ class AppDatabaseMigrationTest {
                     AppDatabase.MIGRATION_1_2,
                     AppDatabase.MIGRATION_2_3,
                     AppDatabase.MIGRATION_3_4,
-                    AppDatabase.MIGRATION_4_5
+                    AppDatabase.MIGRATION_4_5,
+                    AppDatabase.MIGRATION_5_6, AppDatabase.MIGRATION_6_7
                 )
                 .build()
 
@@ -461,7 +722,8 @@ class AppDatabaseMigrationTest {
                     AppDatabase.MIGRATION_1_2,
                     AppDatabase.MIGRATION_2_3,
                     AppDatabase.MIGRATION_3_4,
-                    AppDatabase.MIGRATION_4_5
+                    AppDatabase.MIGRATION_4_5,
+                    AppDatabase.MIGRATION_5_6, AppDatabase.MIGRATION_6_7
                 )
                 .build()
 
@@ -479,6 +741,15 @@ class AppDatabaseMigrationTest {
 
     @Test
     fun migrate4To5AddsDestDirColumnAndPreservesExistingRecords() = runTest {
+        verifyV4Records(earlyV6 = false)
+    }
+
+    @Test
+    fun earlyV6WithoutMoveDestinationsUpgradesWithItsExistingRulesAndCopies() = runTest {
+        verifyV4Records(earlyV6 = true)
+    }
+
+    private suspend fun verifyV4Records(earlyV6: Boolean) {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val dbFile = File(context.cacheDir, "migration-4-5-${System.nanoTime()}.db")
         var migratedDb: AppDatabase? = null
@@ -558,7 +829,15 @@ class AppDatabaseMigrationTest {
                     AppDatabase.MIGRATION_1_2,
                     AppDatabase.MIGRATION_2_3,
                     AppDatabase.MIGRATION_3_4,
-                    AppDatabase.MIGRATION_4_5
+                    AppDatabase.MIGRATION_4_5,
+                    if (earlyV6) object : androidx.room.migration.Migration(5, 6) {
+                        override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                            AppDatabase.MIGRATION_5_6.migrate(db)
+                            // The early v6 APK shipped file observations before destination ownership.
+                            db.execSQL("DROP TABLE move_destinations")
+                        }
+                    } else AppDatabase.MIGRATION_5_6,
+                    AppDatabase.MIGRATION_6_7
                 )
                 .build()
 

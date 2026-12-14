@@ -11,38 +11,20 @@ import android.provider.Settings
 import androidx.core.content.ContextCompat
 
 object PermissionHelper {
-    private val legacyPermissions: Array<String>
-        get() = when {
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU -> arrayOf(
-                Manifest.permission.READ_MEDIA_IMAGES,
-                Manifest.permission.READ_MEDIA_VIDEO,
-                Manifest.permission.READ_MEDIA_AUDIO
-            )
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN -> buildList {
-                add(Manifest.permission.READ_EXTERNAL_STORAGE)
-                if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.Q) {
-                    add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
-                }
-            }.toTypedArray()
-            else -> emptyArray()
-        }
-
     fun legacyPermissionList(): Array<String> =
-        if (supportsLegacyPermissions()) legacyPermissions else emptyArray()
-
-    fun hasMediaPermissions(context: Context): Boolean {
-        val permissions = legacyPermissions
-        if (permissions.isEmpty()) return true
-        return permissions.all { permission ->
-            ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
+        if (supportsLegacyPermissions()) {
+            arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE, Manifest.permission.WRITE_EXTERNAL_STORAGE)
+        } else {
+            emptyArray()
         }
-    }
 
     fun hasAllFilesAccess(context: Context): Boolean {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             Environment.isExternalStorageManager()
         } else {
-            hasMediaPermissions(context)
+            legacyPermissionList().all { permission ->
+                ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
+            }
         }
     }
 

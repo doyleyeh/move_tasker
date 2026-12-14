@@ -1,6 +1,7 @@
 package com.example.movetasker.data.entity
 
 import androidx.room.Entity
+import androidx.room.ColumnInfo
 import androidx.room.PrimaryKey
 
 @Entity(tableName = "rules")
@@ -17,7 +18,8 @@ data class RuleEntity(
     val transferMode: TransferMode = TransferMode.MOVE,
     val includeSubfolders: Boolean = false,
     val conflictPolicy: ConflictPolicy = ConflictPolicy.RENAME,
-    val wifiOnly: Boolean = false
+    val wifiOnly: Boolean = false,
+    @ColumnInfo(defaultValue = "0") val waitForStableFiles: Boolean = false
 ) {
     fun isSafCapable(): Boolean = !sourceUri.isNullOrBlank() && !destinationUri.isNullOrBlank()
 

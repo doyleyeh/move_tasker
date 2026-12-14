@@ -82,6 +82,7 @@ fun MoveTaskerNavHost(
             RuleEditorScreen(
                 ruleId = if (id == -1L) null else id,
                 viewModel = rulesViewModel,
+                hasAllFilesAccess = permissionsGranted,
                 onFinished = { navController.popBackStack() }
             )
         }

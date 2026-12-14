@@ -11,12 +11,15 @@ import com.example.movetasker.data.dao.CopiedRecordDao
 import com.example.movetasker.data.dao.MoveLogDao
 import com.example.movetasker.data.dao.RuleDao
 import com.example.movetasker.data.entity.CopiedRecordEntity
+import com.example.movetasker.data.entity.FileObservation
+import com.example.movetasker.data.entity.MoveDestination
+import com.example.movetasker.data.entity.MoveSourceStage
 import com.example.movetasker.data.entity.MoveLogEntity
 import com.example.movetasker.data.entity.RuleEntity
 
 @Database(
-    entities = [RuleEntity::class, MoveLogEntity::class, CopiedRecordEntity::class],
-    version = 5,
+    entities = [RuleEntity::class, MoveLogEntity::class, CopiedRecordEntity::class, FileObservation::class, MoveDestination::class, MoveSourceStage::class],
+    version = 7,
     exportSchema = false
 )
 @TypeConverters(Converters::class)
@@ -73,6 +76,51 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        private fun ensureMoveDestinations(db: SupportSQLiteDatabase) {
+            db.execSQL("""
+                CREATE TABLE IF NOT EXISTS move_destinations (
+                    ruleId INTEGER NOT NULL, directoryKey TEXT NOT NULL, nameKey TEXT NOT NULL,
+                    sourceKey TEXT NOT NULL, displayName TEXT NOT NULL,
+                    PRIMARY KEY(ruleId, directoryKey, nameKey),
+                    FOREIGN KEY(ruleId) REFERENCES rules(id) ON DELETE CASCADE
+                )
+            """.trimIndent())
+            db.execSQL("CREATE INDEX IF NOT EXISTS index_move_destinations_ruleId_sourceKey ON move_destinations(ruleId, sourceKey)")
+        }
+
+        val MIGRATION_5_6: Migration = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                ensureMoveDestinations(db)
+                db.execSQL("ALTER TABLE rules ADD COLUMN waitForStableFiles INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("""
+                    CREATE TABLE file_observations (
+                        ruleId INTEGER NOT NULL, sourceKey TEXT NOT NULL,
+                        size INTEGER NOT NULL, modified INTEGER NOT NULL, unchangedSince INTEGER NOT NULL,
+                        PRIMARY KEY(ruleId, sourceKey),
+                        FOREIGN KEY(ruleId) REFERENCES rules(id) ON DELETE CASCADE
+                    )
+                """.trimIndent())
+            }
+        }
+
+        val MIGRATION_6_7: Migration = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                // Some v6 installations predate destination ownership tracking.
+                ensureMoveDestinations(db)
+                db.execSQL("ALTER TABLE copied_records ADD COLUMN pendingBackupName TEXT")
+                db.execSQL("ALTER TABLE copied_records ADD COLUMN pendingBackupDocumentId TEXT")
+                db.execSQL("ALTER TABLE copied_records ADD COLUMN pendingBackupSha256 TEXT")
+                db.execSQL("""
+                    CREATE TABLE move_source_stages (
+                        ruleId INTEGER NOT NULL, requestedName TEXT NOT NULL, sourcePath TEXT NOT NULL,
+                        sourceUri TEXT, sourceIdentity TEXT NOT NULL, sourceKey TEXT NOT NULL,
+                        originalRelativePath TEXT NOT NULL, parentDocumentId TEXT, destination TEXT NOT NULL,
+                        actualName TEXT, stagedDocumentId TEXT, PRIMARY KEY(ruleId, requestedName)
+                    )
+                """.trimIndent())
+            }
+        }
+
         @Volatile
         private var INSTANCE: AppDatabase? = null
 
@@ -85,7 +133,7 @@ abstract class AppDatabase : RoomDatabase() {
         private fun buildDatabase(context: Context): AppDatabase {
             migrateLegacyDatabaseIfNeeded(context)
             return Room.databaseBuilder(context, AppDatabase::class.java, DB_NAME)
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7)
                 .build()
         }
 

@@ -3,6 +3,7 @@ package com.example.movetasker.storage
 import android.content.ContentResolver
 import android.content.Context
 import android.database.ContentObserver
+import android.database.Cursor
 import android.net.Uri
 import android.os.Build
 import android.os.ParcelFileDescriptor
@@ -209,6 +210,8 @@ class SafStorageEndpoint(
             )
         }
 
+        // Publication can succeed at the provider even if writing or verification then fails.
+        dirChildrenByDocId.remove(parentDocId)
         val (resolvedTargetUri, bytesWritten, writtenDigest) = writeFreshDocument(
             dir, effectiveMimeType, displayName, input, expectedSize, verifyAfterWrite
         )
@@ -242,7 +245,8 @@ class SafStorageEndpoint(
             }
         }
 
-        val actualName = confirmCreatedName(resolvedTargetUri, displayName, normalizedDir, parentDocId)
+        val (actualName, isPartial) = confirmCreatedName(resolvedTargetUri, displayName, normalizedDir, parentDocId,
+            requireComplete = verifyAfterWrite)
         val relPath = joinRelativePath(normalizedDir, actualName)
         childrenList.removeAll { it.nativeRef == resolvedTargetDocId }
         childrenList.add(
@@ -254,16 +258,19 @@ class SafStorageEndpoint(
                 lastModified = System.currentTimeMillis(),
                 mimeType = effectiveMimeType,
                 nativeRef = resolvedTargetDocId,
-                parentDocumentId = parentDocId
+                parentDocumentId = parentDocId,
+                isPartial = isPartial
             )
         )
+        dirChildrenByDocId[parentDocId] = childrenList
 
         return WrittenFile(
             displayName = actualName,
             relativePath = relPath,
             displayPath = displayPathFor(relPath),
             bytesWritten = bytesWritten,
-            contentVerified = verifyAfterWrite
+            contentVerified = verifyAfterWrite,
+            isPartial = isPartial
         )
     }
 
@@ -477,24 +484,10 @@ class SafStorageEndpoint(
             }
         }
 
-        // 4. Strictly verify the published document landed at the exact target displayName
-        // BEFORE deleting the backup copy (some SAF providers auto-rename collisions to "name (1)").
-        val actualName = queryActualDisplayName(finalUri)
-        if (actualName == null || !matchesName(actualName, displayName, normalizedDir)) {
-            childrenList.removeAll { it.nativeRef == existingDocId }
-            dirChildrenByDocId.remove(parentDocId)
-            if (actualName != null) {
-                throw IOException(
-                    "SAF overwrite conflict for '$displayName': provider published replacement as '$actualName' instead; kept that file and preserved previous file at '$backupDisplayPath'"
-                )
-            } else {
-                throw IOException(
-                    "Could not verify published SAF display name for '$displayName'; preserved previous file at '$backupDisplayPath'"
-                )
-            }
-        }
+        // Invalidate the old public name as soon as publication succeeds.
+        dirChildrenByDocId.remove(parentDocId)
 
-        // 5. Read back the actually published document and verify byte length + SHA-256 BEFORE
+        // 4. Read back the actually published document and verify byte length + SHA-256 BEFORE
         // deleting the backup copy. Never delete finalUri on post-publish failure because on
         // path-based SAF providers a concurrent writer may have replaced displayName at finalUri.
         if (verifyAfterWrite) {
@@ -552,8 +545,35 @@ class SafStorageEndpoint(
             }
         }
 
-        // 6. Best-effort delete of the backup copy now that exact-name & content verification passed.
-        deleteQuietly(backupUri)
+        // A provider can rename the file or mark it incomplete while its bytes are being read.
+        val publishedInfo = queryDocumentNameAndFlags(finalUri)
+        val actualName = publishedInfo?.name
+        if (actualName == null || !matchesName(actualName, displayName, normalizedDir)) {
+            if (actualName != null) {
+                throw IOException(
+                    "SAF overwrite conflict for '$displayName': provider published replacement as '$actualName' instead; kept that file and preserved previous file at '$backupDisplayPath'"
+                )
+            }
+            throw IOException(
+                "Could not verify published SAF display name for '$displayName'; preserved previous file at '$backupDisplayPath'"
+            )
+        }
+        if (verifyAfterWrite && publishedInfo.isPartial) {
+            throw IOException("Document provider marked '$actualName' incomplete; preserved previous file at '$backupDisplayPath'")
+        }
+
+        // An asynchronous provider can accept all bytes before the published document is ready.
+        // Keep the old version until the executor has verified the completed public copy.
+        val retainedBackup = if (publishedInfo.isPartial) {
+            existing.copy(
+                name = actualBackupName,
+                relativePath = joinRelativePath(normalizedDir, actualBackupName),
+                nativeRef = DocumentsContract.getDocumentId(backupUri)
+            )
+        } else {
+            deleteQuietly(backupUri)
+            null
+        }
 
         val finalDocId = DocumentsContract.getDocumentId(finalUri)
         val relPath = joinRelativePath(normalizedDir, actualName)
@@ -567,16 +587,20 @@ class SafStorageEndpoint(
                 lastModified = System.currentTimeMillis(),
                 mimeType = effectiveMimeType,
                 nativeRef = finalDocId,
-                parentDocumentId = parentDocId
+                parentDocumentId = parentDocId,
+                isPartial = publishedInfo.isPartial
             )
         )
+        dirChildrenByDocId[parentDocId] = childrenList
 
         return WrittenFile(
             displayName = actualName,
             relativePath = relPath,
             displayPath = displayPathFor(relPath),
             bytesWritten = bytesWritten,
-            contentVerified = verifyAfterWrite
+            contentVerified = verifyAfterWrite,
+            isPartial = publishedInfo.isPartial,
+            retainedBackup = retainedBackup
         )
     }
 
@@ -672,11 +696,16 @@ class SafStorageEndpoint(
         val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
         return try {
             contentResolver.query(docUri, CHILD_PROJECTION, null, null, null)?.use { cursor ->
+                if (cursor.extras?.containsKey(DocumentsContract.EXTRA_ERROR) == true ||
+                    cursor.extras?.getBoolean(DocumentsContract.EXTRA_LOADING, false) == true) {
+                    throw IOException("Could not recheck SAF document '${item.name}'")
+                }
                 if (!cursor.moveToFirst()) return null
                 val nameCol = cursor.getColumnIndex(Document.COLUMN_DISPLAY_NAME)
                 val mimeCol = cursor.getColumnIndex(Document.COLUMN_MIME_TYPE)
                 val sizeCol = cursor.getColumnIndex(Document.COLUMN_SIZE)
                 val modCol = cursor.getColumnIndex(Document.COLUMN_LAST_MODIFIED)
+                val flagsCol = cursor.getColumnIndex(Document.COLUMN_FLAGS)
                 val currentName = if (nameCol >= 0 && !cursor.isNull(nameCol)) cursor.getString(nameCol) else item.name
                 val currentMime = if (mimeCol >= 0 && !cursor.isNull(mimeCol)) cursor.getString(mimeCol) else null
                 val currentSize = if (sizeCol >= 0 && !cursor.isNull(sizeCol)) cursor.getLong(sizeCol) else -1L
@@ -690,7 +719,8 @@ class SafStorageEndpoint(
                     lastModified = currentMod,
                     mimeType = currentMime,
                     nativeRef = docId,
-                    parentDocumentId = item.parentDocumentId
+                    parentDocumentId = item.parentDocumentId,
+                    isPartial = cursor.isPartialDocument(flagsCol)
                 )
             }
         } catch (_: FileNotFoundException) {
@@ -698,10 +728,11 @@ class SafStorageEndpoint(
         }
     }
 
-    override fun stageForSafeDelete(item: StorageItem): DeleteStageResult {
+    override fun stageForSafeDelete(item: StorageItem, stagedName: String): DeleteStageResult {
+        require(stagedName.startsWith(DELETE_STAGING_PREFIX) && '/' !in stagedName && '\\' !in stagedName &&
+            '\u0000' !in stagedName) { "Invalid staged name" }
         val docId = item.nativeRef as? String ?: return DeleteStageResult.Unsupported
         val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
-        val stagedName = buildSafeStagedName(DELETE_STAGING_PREFIX, item.name)
         val stagedUri = try {
             DocumentsContract.renameDocument(contentResolver, docUri, stagedName)
         } catch (se: SecurityException) {
@@ -713,7 +744,8 @@ class SafStorageEndpoint(
         } ?: return DeleteStageResult.Failed("SAF provider returned null when isolating '${item.name}'")
 
         val stagedDocId = DocumentsContract.getDocumentId(stagedUri)
-        val actualStagedName = queryActualDisplayName(stagedUri)
+        val stagedInfo = queryDocumentNameAndFlags(stagedUri)
+        val actualStagedName = stagedInfo?.name
         val parentDir = parentRelativePath(item.relativePath)
         val stagedRel = joinRelativePath(parentDir, actualStagedName ?: stagedName)
         pruneCacheForDeletedItem(item)
@@ -722,7 +754,8 @@ class SafStorageEndpoint(
             item.copy(
                 name = actualStagedName ?: stagedName,
                 relativePath = stagedRel,
-                nativeRef = stagedDocId
+                nativeRef = stagedDocId,
+                isPartial = stagedInfo?.isPartial == true
             )
         )
     }
@@ -782,13 +815,20 @@ class SafStorageEndpoint(
             expectedSha256
         )
         val stagedUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, stagedDocId)
+        fun checkProviderStatus() {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) requireCurrentItem(stagedItem).requireComplete()
+        }
+        fun deleteStreamingSource(): SafeDeleteResult {
+            checkProviderStatus()
+            return super.deleteStagedIfUnchanged(stagedItem, originalItem, expectedSize, expectedSha256)
+        }
         val pfd = try {
             contentResolver.openFileDescriptor(stagedUri, "r")
         } catch (se: SecurityException) {
             throw se
         } catch (_: Exception) {
             null
-        } ?: return super.deleteStagedIfUnchanged(stagedItem, originalItem, expectedSize, expectedSha256)
+        } ?: return deleteStreamingSource()
 
         var leaseAcquired = false
         try {
@@ -796,7 +836,7 @@ class SafStorageEndpoint(
             if (!isRegularFileFd(fd)) {
                 // Streaming/pipe SAF provider: cannot inspect inode leases or seek post-delete.
                 pfd.closeSafely(leaseAcquired = false)
-                return super.deleteStagedIfUnchanged(stagedItem, originalItem, expectedSize, expectedSha256)
+                return deleteStreamingSource()
             }
 
             // Layer 1 (Android API 30+): Try exclusive kernel write lease on the regular file fd
@@ -815,6 +855,8 @@ class SafStorageEndpoint(
             val channel = FileInputStream(fd).channel
             val (preBytes, preDigest) = hashChannel(channel)
             val preMatches = preBytes == expectedSize && preDigest.contentEquals(expectedSha256)
+            // A provider query can block or cause another open. Recheck the lease after it returns.
+            if (preMatches) checkProviderStatus()
             val leaseIntact = !leaseAcquired || isWriteLeaseStillHeld(fd)
             if (!preMatches || !leaseIntact) {
                 pfd.closeSafely(leaseAcquired)
@@ -1089,6 +1131,7 @@ class SafStorageEndpoint(
                     val mimeCol = cursor.getColumnIndex(Document.COLUMN_MIME_TYPE)
                     val sizeCol = cursor.getColumnIndex(Document.COLUMN_SIZE)
                     val modCol = cursor.getColumnIndex(Document.COLUMN_LAST_MODIFIED)
+                    val flagsCol = cursor.getColumnIndex(Document.COLUMN_FLAGS)
                     if (idCol < 0 || nameCol < 0 || mimeCol < 0) {
                         throw IOException("SAF listing for '$normalizedDir' is missing required document columns")
                     }
@@ -1120,7 +1163,8 @@ class SafStorageEndpoint(
                             lastModified = childMod,
                             mimeType = childMime,
                             nativeRef = childDocId,
-                            parentDocumentId = dirDocId
+                            parentDocumentId = dirDocId,
+                            isPartial = cursor.isPartialDocument(flagsCol)
                         )
                         result.add(item)
                     }
@@ -1371,8 +1415,11 @@ class SafStorageEndpoint(
         return createdUri to createdDocId
     }
 
-    private fun confirmCreatedName(uri: Uri, requested: String, relativeDir: String, parentDocId: String): String {
-        val actual = queryActualDisplayName(uri)
+    private fun confirmCreatedName(
+        uri: Uri, requested: String, relativeDir: String, parentDocId: String, requireComplete: Boolean = false
+    ): Pair<String, Boolean> {
+        val info = queryDocumentNameAndFlags(uri)
+        val actual = info?.name
         if (actual == null || !matchesName(actual, requested, relativeDir)) {
             // A provider may publish a numbered sibling if the requested name was claimed
             // concurrently. Do not cache it as the requested path or delete someone else's entry.
@@ -1381,7 +1428,8 @@ class SafStorageEndpoint(
             if (actual == null) throw IOException("Could not confirm the SAF name for '$path'")
             throw IOException("SAF provider returned '$actual' for '$path'; the requested path was not confirmed")
         }
-        return actual
+        if (requireComplete) info.requireComplete()
+        return actual to info.isPartial
     }
 
     private fun openWriteStreamForNewDocument(targetUri: Uri, displayName: String): OutputStream {
@@ -1399,22 +1447,35 @@ class SafStorageEndpoint(
             ?: throw IOException("Failed to open SAF output stream for '$displayName'")
     }
 
-    private fun queryActualDisplayName(docUri: Uri): String? {
+    private fun Cursor.isPartialDocument(flagsColumn: Int): Boolean =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && flagsColumn >= 0 && !isNull(flagsColumn) &&
+            (getInt(flagsColumn) and Document.FLAG_PARTIAL) != 0
+
+    private data class DocumentNameAndFlags(val name: String?, val isPartial: Boolean) {
+        fun requireComplete() {
+            if (isPartial) throw IOException("Document provider marked '$name' incomplete")
+        }
+    }
+
+    private fun queryActualDisplayName(docUri: Uri): String? = queryDocumentNameAndFlags(docUri)?.name
+
+    private fun queryDocumentNameAndFlags(docUri: Uri): DocumentNameAndFlags? {
         return try {
             contentResolver.query(
                 docUri,
-                arrayOf(Document.COLUMN_DISPLAY_NAME),
+                arrayOf(Document.COLUMN_DISPLAY_NAME, Document.COLUMN_FLAGS),
                 null,
                 null,
                 null
             )?.use { cursor ->
                 if (cursor.moveToFirst()) {
                     val col = cursor.getColumnIndex(Document.COLUMN_DISPLAY_NAME)
-                    if (col >= 0 && !cursor.isNull(col)) {
+                    val name = if (col >= 0 && !cursor.isNull(col)) {
                         cursor.getString(col)?.takeIf { it.isNotBlank() }
                     } else {
                         null
                     }
+                    DocumentNameAndFlags(name, cursor.isPartialDocument(cursor.getColumnIndex(Document.COLUMN_FLAGS)))
                 } else {
                     null
                 }
@@ -1447,6 +1508,7 @@ class SafStorageEndpoint(
             Document.COLUMN_DISPLAY_NAME,
             Document.COLUMN_MIME_TYPE,
             Document.COLUMN_SIZE,
+            Document.COLUMN_FLAGS,
             Document.COLUMN_LAST_MODIFIED
         )
     }

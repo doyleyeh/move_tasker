@@ -49,6 +49,46 @@ class SystemSafTransferTest {
     }
 
     @Test
+    fun separateObservedMovesPreserveCaseCollisionsAndOverwriteEachSourcesOwnFile() =
+        withSystemTree { tree, _, source ->
+            val database = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java).build()
+            try {
+                val store = MoveTaskerRepository(database.ruleDao(), database.moveLogDao(), database.copiedRecordDao())
+                val rule = RuleEntity(id = 1, name = "Observed photos", sourcePath = source.path,
+                    destinationPath = "System SAF", destinationUri = tree.toString(),
+                    transferMode = TransferMode.MOVE, conflictPolicy = ConflictPolicy.OVERWRITE)
+                runBlocking { store.insertRule(rule) }
+                fun moveOne(name: String, contents: String) {
+                    source.resolve(name).writeText(contents)
+                    val local = LocalStorageEndpoint(source)
+                    val executor = RuleExecutor(store, { local to SafStorageEndpoint(context, tree, "System SAF") }, { true })
+                    val result = runBlocking { executor.executeObservedFiles(rule, local.canonicalIdentity, setOf(name)) }
+                    assertEquals(0, result.failed)
+                    assertEquals(1, result.transferred)
+                    assertTrue("MOVE must remove the source", !source.resolve(name).exists())
+                }
+                fun contentsByName(): Map<String, String> {
+                    val destination = SafStorageEndpoint(context, tree, "System SAF")
+                    return destination.listChildren("").associate { item ->
+                        item.name to destination.openInputStream(item).bufferedReader().use { it.readText() }
+                    }
+                }
+
+                moveOne("Photo.txt", "upper")
+                moveOne("photo.txt", "lower")
+                val originals = contentsByName()
+                assertEquals(setOf("upper", "lower"), originals.values.toSet())
+                assertEquals(2, originals.size)
+
+                moveOne("Photo.txt", "upper updated")
+                moveOne("photo.txt", "lower updated")
+                assertEquals(originals.mapValues { (_, value) -> "$value updated" }, contentsByName())
+            } finally {
+                database.close()
+            }
+        }
+
+    @Test
     fun skipKeepsSourceWhenExistingDirectorySpellingDiffers() = withSystemTree { tree, root, source ->
         val resolver = context.contentResolver
         val album = requireNotNull(DocumentsContract.createDocument(
@@ -99,35 +139,46 @@ class SystemSafTransferTest {
             val picker = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
                 .putExtra(DocumentsContract.EXTRA_INITIAL_URI, DocumentsContract.buildDocumentUri(authority, id))
             instrumentation.runOnMainSync { activity.startActivityForResult(picker, 9871) }
-            clickPickerButton("com.google.android.documentsui:id/action_menu_select",
+            clickPickerButton(name, false, "com.google.android.documentsui:id/action_menu_select",
                 "com.android.documentsui:id/action_menu_select", "android:id/button1")
-            clickPickerButton("android:id/button1", "com.google.android.documentsui:id/allow",
+            clickPickerButton(name, true, "android:id/button1", "com.google.android.documentsui:id/allow",
                 "com.android.documentsui:id/allow")
-            waitUntil {
+            waitUntil("the selected test folder's write grant") {
                 context.checkUriPermission(root, android.os.Process.myPid(), android.os.Process.myUid(),
                     Intent.FLAG_GRANT_WRITE_URI_PERMISSION) == PackageManager.PERMISSION_GRANTED
             }
             block(tree, root, source)
         } finally {
-            instrumentation.runOnMainSync { activity.finish() }
+            instrumentation.runOnMainSync {
+                activity.finishActivity(9871)
+                activity.finish()
+            }
             source.deleteRecursively()
             shell("rm -r $folder")
         }
     }
 
-    private fun clickPickerButton(vararg ids: String) = waitUntil {
+    private fun clickPickerButton(folder: String, confirm: Boolean, vararg ids: String) = waitUntil(ids.joinToString(" or ")) {
         val root = instrumentation.uiAutomation.rootInActiveWindow ?: return@waitUntil false
+        val owner = root.packageName?.toString()
+        if (owner != "com.android.documentsui" && owner != "com.google.android.documentsui") return@waitUntil false
+        if (root.findAccessibilityNodeInfosByText(folder).isEmpty()) return@waitUntil false
         ids.any { id ->
+            // Android 14 uses button1 for both screens. Only the confirmation has a Cancel button.
+            if (confirm && id == "android:id/button1" &&
+                root.findAccessibilityNodeInfosByViewId("android:id/button2").isEmpty()) return@any false
             root.findAccessibilityNodeInfosByViewId(id).any { node ->
                 node.isEnabled && node.isVisibleToUser && node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
             }
         }
     }
 
-    private fun waitUntil(condition: () -> Boolean) {
+    private fun waitUntil(expected: String, condition: () -> Boolean) {
         val deadline = SystemClock.uptimeMillis() + 15000
         while (!condition()) {
-            check(SystemClock.uptimeMillis() < deadline) { "Timed out waiting for the system document picker" }
+            check(SystemClock.uptimeMillis() < deadline) {
+                "Timed out waiting for $expected. Active window: ${instrumentation.uiAutomation.rootInActiveWindow?.packageName}"
+            }
             SystemClock.sleep(100)
         }
     }

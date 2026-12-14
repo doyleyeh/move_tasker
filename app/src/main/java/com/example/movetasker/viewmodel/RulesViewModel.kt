@@ -4,14 +4,14 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.movetasker.MoveTaskerApplication
-import com.example.movetasker.data.entity.ConflictPolicy
-import com.example.movetasker.data.entity.FileTypeFilter
 import com.example.movetasker.data.entity.RuleEntity
-import com.example.movetasker.data.entity.TransferMode
 import com.example.movetasker.data.repository.MoveTaskerRepository
 import com.example.movetasker.util.MoveTaskerPreferenceManager
 import com.example.movetasker.util.RuleExecutor
+import com.example.movetasker.util.RuleCycleException
 import com.example.movetasker.util.RuleRunResult
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -24,6 +24,10 @@ class RulesViewModel(application: Application) : AndroidViewModel(application) {
     private val repository: MoveTaskerRepository
     private val preferenceManager: MoveTaskerPreferenceManager
     private val ruleExecutor: RuleExecutor
+    private var editorSave: Pair<String, Deferred<String?>>? = null
+
+    internal fun pendingEditorSave(key: String): Deferred<String?>? =
+        editorSave?.takeIf { it.first == key }?.second
 
     internal val loadedRules: StateFlow<List<RuleEntity>?>
     val rules: StateFlow<List<RuleEntity>>
@@ -43,64 +47,37 @@ class RulesViewModel(application: Application) : AndroidViewModel(application) {
             .stateIn(viewModelScope, SharingStarted.Eagerly, preferenceManager.isMoveTaskerEnabled())
     }
 
-    fun toggleRule(rule: RuleEntity, enabled: Boolean) {
-        viewModelScope.launch {
-            repository.setRuleEnabled(rule.id, enabled)
-        }
-    }
+    suspend fun toggleRule(rule: RuleEntity, enabled: Boolean): String? =
+        editRule { repository.setRuleEnabled(rule.id, enabled) }
 
     fun deleteRule(rule: RuleEntity) {
         viewModelScope.launch { repository.deleteRule(rule) }
     }
 
-    fun saveRule(
-        id: Long,
-        name: String,
-        source: String,
-        destination: String,
-        sourceUri: String? = null,
-        destinationUri: String? = null,
-        typeFilter: FileTypeFilter,
-        extensions: String?,
-        enabled: Boolean,
-        transferMode: TransferMode = TransferMode.MOVE,
-        includeSubfolders: Boolean = false,
-        conflictPolicy: ConflictPolicy = ConflictPolicy.RENAME,
-        wifiOnly: Boolean = false
-    ) {
-        val trimmedName = name.trim()
-        val trimmedSource = source.trim()
-        val trimmedDestination = destination.trim()
-        val normalizedSourceUri = sourceUri?.trim()?.ifEmpty { null }
-        val normalizedDestinationUri = destinationUri?.trim()?.ifEmpty { null }
-        if (trimmedName.isBlank() ||
-            (trimmedSource.isBlank() && normalizedSourceUri == null) ||
-            (trimmedDestination.isBlank() && normalizedDestinationUri == null)
+    fun saveRule(draft: RuleEntity, editorKey: String? = null): Deferred<String?> = viewModelScope.async {
+        val rule = draft.normalizedDraft()
+        if (rule.name.isBlank() ||
+            (rule.sourcePath.isBlank() && rule.sourceUri == null) ||
+            (rule.destinationPath.isBlank() && rule.destinationUri == null)
         ) {
-            return
+            return@async "Enter a rule name, source and destination."
         }
-        val rule = RuleEntity(
-            id = id,
-            name = trimmedName,
-            sourcePath = trimmedSource,
-            destinationPath = trimmedDestination,
-            fileTypeFilter = typeFilter,
-            extensionsFilter = extensions?.trim()?.ifEmpty { null },
-            enabled = enabled,
-            sourceUri = normalizedSourceUri,
-            destinationUri = normalizedDestinationUri,
-            transferMode = transferMode,
-            includeSubfolders = includeSubfolders,
-            conflictPolicy = conflictPolicy,
-            wifiOnly = wifiOnly
-        )
-        viewModelScope.launch {
-            if (id == 0L) {
+        editRule {
+            if (rule.id == 0L) {
                 repository.insertRule(rule)
             } else {
                 repository.updateRule(rule)
             }
         }
+    }.also { request -> if (editorKey != null) editorSave = editorKey to request }
+
+    private suspend fun editRule(action: suspend () -> Unit): String? = try {
+        action()
+        null
+    } catch (error: RuleCycleException) {
+        error.message
+    } catch (error: android.database.sqlite.SQLiteException) {
+        "Could not save this rule. Check device storage and try again."
     }
 
     fun observeRule(id: Long) = repository.observeRule(id)
@@ -123,3 +100,22 @@ class RulesViewModel(application: Application) : AndroidViewModel(application) {
     }
 
 }
+
+internal data class InterruptedEditorSave(val message: String, val existingId: Long? = null, val canRetry: Boolean = true)
+
+internal fun recoverEditorSave(draft: RuleEntity, previousMaxId: Long, rules: List<RuleEntity>): InterruptedEditorSave {
+    if (draft.id != 0L) return InterruptedEditorSave("The app restarted during save. Review your draft and tap Save to confirm.", draft.id)
+    val normalized = draft.normalizedDraft()
+    val matches = rules.filter { it.id > previousMaxId && it.copy(id = 0L) == normalized }
+    return when (matches.size) {
+        0 -> InterruptedEditorSave("The app restarted during save. Your draft is here. Tap Save to try again.")
+        1 -> InterruptedEditorSave("A matching rule was saved. Save updates that rule, or cancel to return to the list.", matches.single().id)
+        else -> InterruptedEditorSave("Several matching rules were added. Return to the rules list to choose which one to edit.", canRetry = false)
+    }
+}
+
+private fun RuleEntity.normalizedDraft() = copy(
+    name = name.trim(), sourcePath = sourcePath.trim(), destinationPath = destinationPath.trim(),
+    sourceUri = sourceUri?.trim()?.ifEmpty { null }, destinationUri = destinationUri?.trim()?.ifEmpty { null },
+    extensionsFilter = extensionsFilter?.trim()?.ifEmpty { null }
+)

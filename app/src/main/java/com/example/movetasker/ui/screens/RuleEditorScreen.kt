@@ -35,6 +35,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -50,8 +52,8 @@ import com.example.movetasker.data.entity.FileTypeFilter
 import com.example.movetasker.data.entity.RuleEntity
 import com.example.movetasker.data.entity.TransferMode
 import com.example.movetasker.storage.EndpointResolver
-import com.example.movetasker.util.PermissionHelper
 import com.example.movetasker.viewmodel.RulesViewModel
+import com.example.movetasker.viewmodel.recoverEditorSave
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.Dispatchers
@@ -65,19 +67,21 @@ import kotlinx.coroutines.withContext
 fun RuleEditorScreen(
     ruleId: Long?,
     viewModel: RulesViewModel,
+    hasAllFilesAccess: Boolean,
     onFinished: () -> Unit
 ) {
     val ruleFlow = remember(ruleId) {
         ruleId?.let { viewModel.observeRule(it) } ?: flowOf(null)
     }
     val existingRule by ruleFlow.collectAsState(initial = null)
+    val rules by viewModel.loadedRules.collectAsState()
 
     val context = LocalContext.current
     val scrollState = rememberScrollState()
     val coroutineScope = rememberCoroutineScope()
     val sourcePickGeneration = remember { AtomicInteger(0) }
     val destinationPickGeneration = remember { AtomicInteger(0) }
-    var grantRevision by rememberSaveable { mutableStateOf(0) }
+    var grantRevision by rememberSaveable { mutableIntStateOf(0) }
 
     var initializedForRuleId by rememberSaveable { mutableStateOf<Long?>(null) }
     var name by rememberSaveable { mutableStateOf("") }
@@ -92,6 +96,13 @@ fun RuleEditorScreen(
     var includeSubfolders by rememberSaveable { mutableStateOf(false) }
     var conflictPolicy by rememberSaveable { mutableStateOf(ConflictPolicy.RENAME) }
     var wifiOnly by rememberSaveable { mutableStateOf(false) }
+    var waitForStableFiles by rememberSaveable { mutableStateOf(false) }
+    val editorKey = rememberSaveable { java.util.UUID.randomUUID().toString() }
+    var saving by rememberSaveable { mutableStateOf(false) }
+    var saveError by rememberSaveable { mutableStateOf<String?>(null) }
+    var previousMaxId by rememberSaveable { mutableLongStateOf(0L) }
+    var recoveredRuleId by rememberSaveable { mutableStateOf<Long?>(null) }
+    var canRetrySave by rememberSaveable { mutableStateOf(true) }
 
     val sourcePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         uri?.let {
@@ -154,6 +165,7 @@ fun RuleEditorScreen(
             includeSubfolders = rule.includeSubfolders
             conflictPolicy = rule.conflictPolicy
             wifiOnly = rule.wifiOnly
+            waitForStableFiles = rule.waitForStableFiles
             initializedForRuleId = rule.id
         }
     }
@@ -161,6 +173,34 @@ fun RuleEditorScreen(
     val isSourceNonPrimarySaf = EndpointResolver.isNonPrimarySafUri(sourceUri)
     val isDestinationNonPrimarySaf = EndpointResolver.isNonPrimarySafUri(destinationUri)
     val showWifiOnly = isSourceNonPrimarySaf || isDestinationNonPrimarySaf
+    val draft = RuleEntity(
+        id = ruleId ?: recoveredRuleId ?: 0L, name = name, sourcePath = source, destinationPath = destination,
+        sourceUri = sourceUri, destinationUri = destinationUri, fileTypeFilter = fileType, extensionsFilter = extensions,
+        enabled = enabled, transferMode = transferMode, includeSubfolders = includeSubfolders,
+        conflictPolicy = conflictPolicy, wifiOnly = showWifiOnly && wifiOnly, waitForStableFiles = waitForStableFiles
+    )
+    LaunchedEffect(saving, editorKey, rules != null) {
+        if (!saving) return@LaunchedEffect
+        val request = viewModel.pendingEditorSave(editorKey)
+        if (request != null) {
+            saveError = request.await()
+            saving = false
+            if (saveError == null) onFinished()
+        } else {
+            val persistedRules = rules ?: return@LaunchedEffect
+            val recovery = recoverEditorSave(draft, previousMaxId, persistedRules)
+            recoveredRuleId = recovery.existingId
+            saveError = recovery.message
+            canRetrySave = recovery.canRetry
+            saving = false
+        }
+    }
+    if (saving) {
+        Scaffold(topBar = { TopAppBar(title = { Text("Saving rule") }) }) { padding ->
+            Text("Waiting for the save result…", modifier = Modifier.padding(padding).padding(16.dp))
+        }
+        return
+    }
 
     val staticOverlapError = if (
         (source.isNotBlank() || !sourceUri.isNullOrBlank()) &&
@@ -179,7 +219,7 @@ fun RuleEditorScreen(
 
     val check = folderChecks(existingRule, sourceUri, destinationUri, transferMode, includeSubfolders, grantRevision > 0)
     val needsCheck = staticOverlapError == null && check != FolderChecks() && source.isNotBlank() && destination.isNotBlank()
-    val validation = remember(sourceUri, destinationUri, transferMode, includeSubfolders, grantRevision, check, needsCheck) {
+    val validation = remember(sourceUri, destinationUri, transferMode, includeSubfolders, grantRevision, check, needsCheck, hasAllFilesAccess) {
         mutableStateOf<FolderValidation>(if (needsCheck) FolderValidation.Pending else FolderValidation.Done(null))
     }
     LaunchedEffect(validation) {
@@ -189,8 +229,7 @@ fun RuleEditorScreen(
                 val grants = context.contentResolver.persistedUriPermissions
                 val readable = grants.filter { it.isReadPermission }.mapTo(mutableSetOf()) { it.uri.toString() }
                 val writable = grants.filter { it.isWritePermission }.mapTo(mutableSetOf()) { it.uri.toString() }
-                val localAccess = PermissionHelper.hasAllFilesAccess(context)
-                fun needsGrant(uri: String?) = uri != null && (!localAccess || EndpointResolver.isNonPrimarySafUri(uri))
+                fun needsGrant(uri: String?) = EndpointResolver.usesDocumentProvider(uri, hasAllFilesAccess)
                 folderGrantError(sourceUri.takeIf { check.source && needsGrant(it) },
                     destinationUri.takeIf { check.destination && needsGrant(it) }, transferMode, readable, writable)
                     ?: if (check.overlap) {
@@ -206,14 +245,15 @@ fun RuleEditorScreen(
     }
     val folderError = staticOverlapError ?: (validation.value as? FolderValidation.Done)?.error
 
-    val canSave = (ruleId == null || existingRule != null) &&
+    val recoveredRuleMissing = recoveredRuleId != null && rules?.none { it.id == recoveredRuleId } == true
+    val canSave = canRetrySave && !recoveredRuleMissing && rules != null && (ruleId == null || existingRule != null) &&
         name.isNotBlank() &&
         source.isNotBlank() &&
         destination.isNotBlank() &&
         validation.value != FolderValidation.Pending && folderError == null
 
     Scaffold(
-        topBar = { TopAppBar(title = { Text(if (ruleId == null) "Add Rule" else "Edit Rule") }) }
+        topBar = { TopAppBar(title = { Text(if (draft.id == 0L) "Add Rule" else "Edit Rule") }) }
     ) { paddingValues ->
         Column(
             modifier = Modifier
@@ -274,9 +314,9 @@ fun RuleEditorScreen(
                     optionLabel = ::transferModeLabel,
                     onOptionSelected = { transferMode = it }
                 )
-                if (isSourceNonPrimarySaf && transferMode == TransferMode.MOVE) {
+                if (shouldShowSafMoveNotice(sourceUri, transferMode, hasAllFilesAccess)) {
                     Text(
-                        text = "Tip: Android SAF cannot detect files kept open for writing by another app. Prefer Copy mode if another app actively edits files in this source folder.",
+                        text = "If another app is still writing a file, later changes can be lost. Wait until it finishes or choose Copy to keep the original.",
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         style = MaterialTheme.typography.bodySmall
                     )
@@ -287,6 +327,13 @@ fun RuleEditorScreen(
                     description = "Include files in nested folders and preserve folder structure",
                     checked = includeSubfolders,
                     onCheckedChange = { includeSubfolders = it }
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+                ToggleOptionRow(
+                    title = "Wait for stable files",
+                    description = "Transfer after two checks at least 60 seconds apart show the same size and modification time. This may take until the next scan.",
+                    checked = waitForStableFiles,
+                    onCheckedChange = { waitForStableFiles = it }
                 )
                 Spacer(modifier = Modifier.height(2.dp))
                 LabeledDropdownField(
@@ -379,6 +426,7 @@ fun RuleEditorScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Button(
+                    enabled = !saving,
                     onClick = onFinished,
                     modifier = Modifier.weight(1f)
                 ) {
@@ -386,29 +434,20 @@ fun RuleEditorScreen(
                 }
                 Button(
                     onClick = {
-                        viewModel.saveRule(
-                            id = existingRule?.id ?: 0L,
-                            name = name.trim(),
-                            source = source.trim(),
-                            destination = destination.trim(),
-                            sourceUri = sourceUri,
-                            destinationUri = destinationUri,
-                            typeFilter = fileType,
-                            extensions = extensions.trim(),
-                            enabled = enabled,
-                            transferMode = transferMode,
-                            includeSubfolders = includeSubfolders,
-                            conflictPolicy = conflictPolicy,
-                            wifiOnly = if (showWifiOnly) wifiOnly else false
-                        )
-                        onFinished()
+                        if (saving) return@Button
+                        previousMaxId = rules?.maxOfOrNull { it.id } ?: 0L
+                        saving = true
+                        saveError = null
+                        viewModel.saveRule(draft, editorKey)
                     },
                     modifier = Modifier.weight(1f),
-                    enabled = canSave
+                    enabled = canSave && !saving
                 ) {
                     Text("Save")
                 }
             }
+            val message = if (recoveredRuleMissing) "This rule was deleted. Your draft is still here." else saveError
+            message?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         }
     }
 }
@@ -573,6 +612,12 @@ internal fun folderChecks(
             (sourceChanged || destinationChanged || saved?.includeSubfolders != true)
     )
 }
+
+internal fun shouldShowSafMoveNotice(
+    sourceUri: String?,
+    transferMode: TransferMode,
+    hasAllFilesAccess: Boolean
+): Boolean = transferMode == TransferMode.MOVE && EndpointResolver.usesDocumentProvider(sourceUri, hasAllFilesAccess)
 
 internal fun folderGrantError(
     sourceUri: String?, destinationUri: String?, mode: TransferMode, readable: Set<String>, writable: Set<String>

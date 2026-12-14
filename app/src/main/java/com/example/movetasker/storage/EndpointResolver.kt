@@ -74,6 +74,9 @@ object EndpointResolver {
         return !isPrimaryExternalStorage(parsed.authority, parsed.treeDocId)
     }
 
+    fun usesDocumentProvider(uri: String?, hasAllFilesAccess: Boolean): Boolean =
+        !uri.isNullOrBlank() && (!hasAllFilesAccess || isNonPrimarySafUri(uri))
+
     fun checkOverlapError(
         source: StorageEndpoint,
         dest: StorageEndpoint,
@@ -184,6 +187,51 @@ object EndpointResolver {
         return checkNormalizedOverlap(srcLocation, dstLocation, includeSubfolders)
     }
 
+    internal data class RuleFolder(val storage: String, val parts: List<String>)
+
+    internal fun ruleFolder(path: String, uri: String?): RuleFolder {
+        val location = locationFromPathAndUri(path, uri)
+        if (location is NormalizedLocation.Saf) {
+            if (location.authority == EXTERNAL_STORAGE_AUTHORITY && ':' in location.docId) {
+                return volumeFolder(location.docId.substringBefore(':'), normalizedParts(location.docId.substringAfter(':')))
+            }
+            // Different tree pickers can label the same document differently. Only its provider
+            // can tell whether two distinct opaque IDs denote nested directories.
+            return RuleFolder("saf:" + location.authority, listOf(location.docId))
+        }
+        val parts = normalizedParts(primaryAlias((location as NormalizedLocation.Local).path))
+        val primary = listOf("storage", "emulated", "0")
+        if (parts.take(primary.size) == primary) return volumeFolder("primary", parts.drop(primary.size))
+        if (parts.size >= 2 && parts[0] == "storage" && parts[1] != "emulated" && parts[1] != "self") {
+            return volumeFolder(parts[1], parts.drop(2))
+        }
+        return RuleFolder("local", parts)
+    }
+
+    private fun volumeFolder(volume: String, parts: List<String>) =
+        RuleFolder("volume:" + volume.lowercase(Locale.ROOT), parts.map(::caseFoldStorageName))
+
+    private fun normalizedParts(path: String): List<String> {
+        val parts = mutableListOf<String>()
+        for (component in path.split('/')) {
+            when (component) {
+                "", "." -> Unit
+                ".." -> if (parts.isNotEmpty()) parts.removeAt(parts.lastIndex)
+                else -> parts.add(component)
+            }
+        }
+        return parts
+    }
+
+    // Match legacy spellings in persisted rules and compare them to picker grants.
+    @android.annotation.SuppressLint("SdCardPath")
+    private fun primaryAlias(path: String): String {
+        for (alias in listOf("/sdcard", "/storage/self/primary")) {
+            if (path == alias || path.startsWith("$alias/")) return PRIMARY_STORAGE_ROOT + path.removePrefix(alias)
+        }
+        return path
+    }
+
     private fun resolveEndpoint(
         context: Context,
         path: String,
@@ -194,14 +242,9 @@ object EndpointResolver {
         }
 
         val treeUri = Uri.parse(uriString)
-        val parsed = parseSafTreeUriString(uriString)
-        if (parsed != null && isPrimaryExternalStorage(parsed.authority, parsed.treeDocId)) {
-            val localPath = primaryDocIdToLocalPath(parsed.treeDocId)
-            return if (PermissionHelper.hasAllFilesAccess(context)) {
-                LocalStorageEndpoint(File(localPath))
-            } else {
-                SafStorageEndpoint(context, treeUri, path.ifBlank { localPath })
-            }
+        if (!usesDocumentProvider(uriString, PermissionHelper.hasAllFilesAccess(context))) {
+            val localPath = primaryDocIdToLocalPath(DocumentsContract.getTreeDocumentId(treeUri))
+            return LocalStorageEndpoint(File(localPath))
         }
 
         val label = path.ifBlank { formatSafDisplayName(context, treeUri) }

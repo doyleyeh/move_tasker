@@ -1,5 +1,6 @@
 package com.example.movetasker.service
 
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
@@ -21,15 +22,16 @@ class FileWatchHelperTest {
     @Test
     fun debounceCoalescesBurstIntoSingleExecution() = runTest {
         val triggered = mutableListOf<Long>()
-        val scheduler = RuleDebounceScheduler(
+        val scheduler = RuleDebounceScheduler<Long>(
             scope = this,
             debounceMs = 1_500L,
-            onTrigger = { ruleId -> triggered.add(ruleId) }
+            nowMillis = { testScheduler.currentTime },
+            onTrigger = { ruleId, _ -> triggered.add(ruleId) }
         )
 
         // Fire 10 bursts for rule 1, 100ms apart
         repeat(10) { index ->
-            scheduler.schedule(1L)
+            scheduler.schedule(1L, "photo.jpg")
             if (index < 9) {
                 advanceTimeBy(100L)
                 runCurrent()
@@ -49,10 +51,10 @@ class FileWatchHelperTest {
 
         // Independent scheduling for rule 1 and rule 2; cancelling rule 1 leaves rule 2 intact
         triggered.clear()
-        scheduler.schedule(1L)
+        scheduler.schedule(1L, "photo.jpg")
         advanceTimeBy(500L)
         runCurrent()
-        scheduler.schedule(2L)
+        scheduler.schedule(2L, "clip.mp4")
         advanceTimeBy(500L)
         runCurrent()
         scheduler.cancel(1L)
@@ -69,14 +71,67 @@ class FileWatchHelperTest {
 
         // cancelAll prevents any scheduled rules from firing
         triggered.clear()
-        scheduler.schedule(1L)
-        scheduler.schedule(2L)
+        scheduler.schedule(1L, "photo.jpg")
+        scheduler.schedule(2L, "clip.mp4")
         advanceTimeBy(1_000L)
         runCurrent()
         scheduler.cancelAll()
         advanceTimeBy(2_000L)
         runCurrent()
         assertTrue("cancelAll must prevent all pending triggers", triggered.isEmpty())
+    }
+
+    @Test
+    fun busySiblingCannotPostponeReadyFilesAndRecreatedPathWaitsForItsOwnClose() = runTest {
+        val batches = mutableListOf<Set<String>>()
+        val scheduler = RuleDebounceScheduler<Long>(
+            scope = this,
+            debounceMs = 100,
+            nowMillis = { testScheduler.currentTime },
+            onTrigger = { _, paths -> batches.add(paths) }
+        )
+        scheduler.schedule(1L, "album/a.jpg")
+        scheduler.schedule(1L, "album/b.jpg")
+        scheduler.schedule(1L, "album/replaced.jpg")
+        repeat(3) {
+            advanceTimeBy(30)
+            scheduler.schedule(1L, "busy.jpg")
+        }
+        scheduler.discard(1L, "album/replaced.jpg")
+        advanceTimeBy(10)
+        runCurrent()
+        assertEquals(listOf(setOf("album/a.jpg", "album/b.jpg")), batches)
+
+        advanceTimeBy(90)
+        runCurrent()
+        assertEquals(listOf(setOf("album/a.jpg", "album/b.jpg"), setOf("busy.jpg")), batches)
+        assertEquals(0, scheduler.pendingCount())
+    }
+
+    @Test
+    fun removedDirectoryInvalidatesAlreadyDispatchedWorkWithoutDroppingOtherPaths() = runTest {
+        val release = CompletableDeferred<Unit>()
+        val scheduler = RuleDebounceScheduler<Long>(
+            scope = this,
+            debounceMs = 100,
+            nowMillis = { testScheduler.currentTime },
+            onTrigger = { _, _ -> release.await() }
+        )
+        listOf("album/moved.jpg", "album/nested/moved.jpg", "album2/stays.jpg", "reopened.jpg")
+            .forEach { scheduler.schedule(1L, it) }
+        advanceTimeBy(100)
+        runCurrent()
+        assertTrue(scheduler.isDispatched(1L, "album/moved.jpg"))
+        scheduler.discardDirectory(1L, "album")
+        scheduler.schedule(1L, "reopened.jpg")
+        assertFalse(scheduler.isDispatched(1L, "album/moved.jpg"))
+        assertFalse(scheduler.isDispatched(1L, "album/nested/moved.jpg"))
+        assertFalse(scheduler.isDispatched(1L, "reopened.jpg"))
+        assertTrue(scheduler.isDispatched(1L, "album2/stays.jpg"))
+        release.complete(Unit)
+        advanceTimeBy(100)
+        runCurrent()
+        assertEquals(0, scheduler.pendingCount())
     }
 
     @Test
@@ -111,10 +166,10 @@ class FileWatchHelperTest {
         assertFalse(FileWatchEventHelper.shouldTriggerTransfer(createDir))
         assertTrue(FileWatchEventHelper.isSubdirEvent(createDir))
 
-        // Directory MOVED_TO | ISDIR (0x40000080) attaches subdir watch AND triggers transfer (masked high bit)
+        // Directory MOVED_TO | ISDIR (0x40000080) attaches a subdir watch; its contents have no file completion signal
         val movedToDir = movedTo or isDir
         assertEquals(0x40000080, movedToDir)
-        assertTrue(FileWatchEventHelper.shouldTriggerTransfer(movedToDir))
+        assertFalse(FileWatchEventHelper.shouldTriggerTransfer(movedToDir))
         assertTrue(FileWatchEventHelper.isSubdirEvent(movedToDir))
 
         // Non-transfer read/open events (with or without ISDIR) are ignored
@@ -168,10 +223,11 @@ class FileWatchHelperTest {
         val capturedErrors = mutableListOf<Pair<Long, Throwable>>()
         var failFirst = true
 
-        val scheduler = RuleDebounceScheduler(
+        val scheduler = RuleDebounceScheduler<Long>(
             scope = this,
             debounceMs = 1_500L,
-            onTrigger = { ruleId ->
+            nowMillis = { testScheduler.currentTime },
+            onTrigger = { ruleId, _ ->
                 if (ruleId == 1L && failFirst) {
                     failFirst = false
                     throw IllegalStateException("Simulated transient DB failure")
@@ -183,7 +239,7 @@ class FileWatchHelperTest {
             }
         )
 
-        scheduler.schedule(1L)
+        scheduler.schedule(1L, "photo.jpg")
         advanceTimeBy(1_500L)
         runCurrent()
 
@@ -194,8 +250,8 @@ class FileWatchHelperTest {
         assertEquals(0, scheduler.pendingCount())
 
         // Subsequent triggers on both the failed rule and another rule still execute
-        scheduler.schedule(1L)
-        scheduler.schedule(2L)
+        scheduler.schedule(1L, "photo.jpg")
+        scheduler.schedule(2L, "clip.mp4")
         assertEquals(2, scheduler.pendingCount())
 
         advanceTimeBy(1_500L)

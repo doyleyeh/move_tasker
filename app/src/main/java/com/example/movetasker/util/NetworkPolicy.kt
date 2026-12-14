@@ -5,7 +5,7 @@ import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 
 object NetworkPolicy {
-    fun isUnmeteredConnected(context: Context): Boolean {
+    fun isWifiConnected(context: Context): Boolean {
         return try {
             val connectivityManager = context.getSystemService(ConnectivityManager::class.java)
                 ?: return false
@@ -13,7 +13,7 @@ object NetworkPolicy {
             val capabilities = connectivityManager.getNetworkCapabilities(activeNetwork)
                 ?: return false
             capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-                capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+                capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
         } catch (_: SecurityException) {
             false
         }

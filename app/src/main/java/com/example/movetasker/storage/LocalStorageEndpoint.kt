@@ -136,14 +136,15 @@ open class LocalStorageEndpoint(
         )
     }
 
-    override fun stageForSafeDelete(item: StorageItem): DeleteStageResult {
+    override fun stageForSafeDelete(item: StorageItem, stagedName: String): DeleteStageResult {
+        require(stagedName.startsWith(DELETE_STAGING_PREFIX) && '/' !in stagedName && '\\' !in stagedName &&
+            '\u0000' !in stagedName) { "Invalid staged name" }
         val sourceFile = resolveItem(item)
         if (!sourceFile.exists() || !sourceFile.isFile) {
             return DeleteStageResult.Failed("Source file no longer exists: ${sourceFile.absolutePath}")
         }
         val parentDir = sourceFile.parentFile
             ?: return DeleteStageResult.Failed("Missing parent directory for ${sourceFile.absolutePath}")
-        val stagedName = buildSafeStagedName(DELETE_STAGING_PREFIX, item.name)
         val stagedFile = File(parentDir, stagedName)
         try {
             moveWithoutOverwrite(sourceFile, stagedFile)
@@ -511,9 +512,11 @@ open class LocalStorageEndpoint(
         } catch (_: IOException) {
             dir.absolutePath
         }
-        return path.startsWith("/storage/") ||
-            path.startsWith("/sdcard/") ||
-            path == "/sdcard" ||
+        // Legacy rules can contain this mount alias even when canonicalization fails.
+        @Suppress("SdCardPath")
+        val isLegacySharedStorage = path == "/sdcard" || path.startsWith("/sdcard/")
+        return isLegacySharedStorage ||
+            path.startsWith("/storage/") ||
             path.startsWith("/mnt/media_rw/") ||
             path.startsWith("/mnt/user/")
     }

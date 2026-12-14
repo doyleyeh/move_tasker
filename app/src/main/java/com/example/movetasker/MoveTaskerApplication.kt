@@ -1,6 +1,10 @@
 package com.example.movetasker
 
 import android.app.Application
+import android.util.Log
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import com.example.movetasker.data.local.AppDatabase
 import com.example.movetasker.data.repository.MoveTaskerRepository
 import com.example.movetasker.storage.EndpointResolver
@@ -23,12 +27,19 @@ class MoveTaskerApplication : Application() {
             endpointFactory = { rule ->
                 EndpointResolver.resolveSource(this, rule) to EndpointResolver.resolveDestination(this, rule)
             },
-            isUnmeteredNetwork = { NetworkPolicy.isUnmeteredConnected(this) },
+            isWifiConnected = { NetworkPolicy.isWifiConnected(this) },
             hasLocalStoragePermission = { PermissionHelper.hasAllFilesAccess(this) }
         )
     }
 
     override fun onCreate() {
         super.onCreate()
+        CoroutineScope(Dispatchers.IO).launch {
+            try {
+                ruleExecutor.recoverInterruptedMoves { EndpointResolver.resolveSource(this@MoveTaskerApplication, it) }
+            } catch (e: Exception) {
+                Log.e("MoveTasker", "Interrupted move recovery could not run", e)
+            }
+        }
     }
 }

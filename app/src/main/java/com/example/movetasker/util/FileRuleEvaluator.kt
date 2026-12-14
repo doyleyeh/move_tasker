@@ -35,11 +35,8 @@ object FileRuleEvaluator {
             ""
         }
 
-        val extensionFilters = rule.extensionsFilter?.split(',')
-            ?.map { it.trim().removePrefix(".").lowercase(Locale.US) }
-            ?.filter { it.isNotEmpty() }
-            ?.toSet()
-        if (!extensionFilters.isNullOrEmpty()) {
+        val extensionFilters = customExtensions(rule)
+        if (extensionFilters.isNotEmpty()) {
             return extensionFilters.contains(extension)
         }
         return when (rule.fileTypeFilter) {
@@ -49,4 +46,8 @@ object FileRuleEvaluator {
             FileTypeFilter.OTHER -> !(imageExtensions + videoExtensions + documentExtensions).contains(extension)
         }
     }
+
+    internal fun customExtensions(rule: RuleEntity): Set<String> =
+        rule.extensionsFilter?.split(',')?.map { it.trim().removePrefix(".").lowercase(Locale.US) }
+            ?.filter { it.isNotEmpty() }?.toSet().orEmpty()
 }

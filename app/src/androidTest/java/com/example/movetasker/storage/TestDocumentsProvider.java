@@ -154,6 +154,12 @@ public class TestDocumentsProvider extends DocumentsProvider {
     private volatile boolean denyIsChild = false;
     private volatile boolean supportFindPath = false;
     public static final String EXTRA_LISTING_FAULT = "listingFault";
+    public static final String EXTRA_PARTIAL_DOC_ID_PREFIX = "partialDocIdPrefix";
+    public static final String EXTRA_PARTIAL_ON_READ_PREFIX = "partialOnReadPrefix";
+    public static final String EXTRA_FAIL_NEXT_QUERY_ID = "failNextQueryId";
+    private volatile String partialDocIdPrefix;
+    private volatile String partialOnReadPrefix;
+    private volatile String failNextQueryId;
     private volatile String listingFault;
     private volatile boolean loadingForever = false;
     private volatile boolean loadingOnceThenNotify = false;
@@ -290,6 +296,10 @@ public class TestDocumentsProvider extends DocumentsProvider {
 
     @Override
     public Cursor queryDocument(String documentId, String[] projection) throws FileNotFoundException {
+        if (documentId.equals(failNextQueryId)) {
+            failNextQueryId = null;
+            throw new FileNotFoundException("Simulated document query failure");
+        }
         VirtualDoc vdoc = virtualDocs.get(documentId);
         if (vdoc != null) {
             MatrixCursor cursor = new MatrixCursor(
@@ -322,8 +332,10 @@ public class TestDocumentsProvider extends DocumentsProvider {
         }
         counter.incrementAndGet();
 
-        MatrixCursor cursor = new MatrixCursor(
-                projection != null ? projection : DEFAULT_DOCUMENT_PROJECTION);
+        List<String> columns = new ArrayList<>(Arrays.asList(projection != null ? projection : DEFAULT_DOCUMENT_PROJECTION));
+        if ("missing-size".equals(listingFault)) columns.remove(Document.COLUMN_SIZE);
+        if ("missing-modified".equals(listingFault)) columns.remove(Document.COLUMN_LAST_MODIFIED);
+        MatrixCursor cursor = new MatrixCursor(columns.toArray(new String[0]));
         if ("error".equals(listingFault)) {
             Bundle extras = new Bundle();
             extras.putString(DocumentsContract.EXTRA_ERROR, "Test backend unavailable");
@@ -600,6 +612,11 @@ public class TestDocumentsProvider extends DocumentsProvider {
             throw new FileNotFoundException("Document not found: " + documentId);
         }
         boolean isWrite = mode != null && mode.contains("w");
+        String prefix = partialOnReadPrefix;
+        if (!isWrite && prefix != null && documentId.startsWith(prefix)) {
+            partialDocIdPrefix = documentId;
+            partialOnReadPrefix = null;
+        }
         String blockedReadName = failReadbackOnName;
         if (!isWrite && blockedReadName != null && blockedReadName.equals(file.getName())) {
             throw new FileNotFoundException("Simulated unreadable published destination: " + documentId);
@@ -655,6 +672,15 @@ public class TestDocumentsProvider extends DocumentsProvider {
         }
         if (METHOD_CONFIGURE.equals(method)) {
             if (extras != null) {
+                if (extras.containsKey(EXTRA_PARTIAL_DOC_ID_PREFIX)) {
+                    partialDocIdPrefix = extras.getString(EXTRA_PARTIAL_DOC_ID_PREFIX);
+                }
+                if (extras.containsKey(EXTRA_PARTIAL_ON_READ_PREFIX)) {
+                    partialOnReadPrefix = extras.getString(EXTRA_PARTIAL_ON_READ_PREFIX);
+                }
+                if (extras.containsKey(EXTRA_FAIL_NEXT_QUERY_ID)) {
+                    failNextQueryId = extras.getString(EXTRA_FAIL_NEXT_QUERY_ID);
+                }
                 if (extras.containsKey(EXTRA_FAIL_WT_WRITES)) {
                     failWtWrites = extras.getBoolean(EXTRA_FAIL_WT_WRITES);
                 }
@@ -867,6 +893,9 @@ public class TestDocumentsProvider extends DocumentsProvider {
         denyIsChild = false;
         supportFindPath = false;
         listingFault = null;
+        partialDocIdPrefix = null;
+        partialOnReadPrefix = null;
+        failNextQueryId = null;
         loadingForever = false;
         loadingOnceThenNotify = false;
         failDeleteDocId = null;
@@ -992,6 +1021,11 @@ public class TestDocumentsProvider extends DocumentsProvider {
         String mimeType = isDir ? Document.MIME_TYPE_DIR : guessMimeType(file.getName());
         int flags = Document.FLAG_SUPPORTS_DELETE | (hideRenameFlag ? 0 : Document.FLAG_SUPPORTS_RENAME);
         flags |= isDir ? Document.FLAG_DIR_SUPPORTS_CREATE : Document.FLAG_SUPPORTS_WRITE;
+        String partialPrefix = partialDocIdPrefix;
+        if (partialPrefix != null && documentId.startsWith(partialPrefix) &&
+                android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+            flags |= Document.FLAG_PARTIAL;
+        }
         String displayName = ROOT_DOC_ID.equals(documentId) ? "Test SAF Root" : file.getName();
         cursor.newRow()
                 .add(Document.COLUMN_DOCUMENT_ID, documentId)

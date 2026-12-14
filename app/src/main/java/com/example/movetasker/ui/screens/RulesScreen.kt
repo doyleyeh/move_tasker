@@ -62,7 +62,7 @@ fun RulesScreen(
     onAddRule: () -> Unit,
     onEditRule: (Long) -> Unit,
     onViewLogs: () -> Unit,
-    onToggleRule: (RuleEntity, Boolean) -> Unit,
+    onToggleRule: suspend (RuleEntity, Boolean) -> String?,
     onDeleteRule: (RuleEntity) -> Unit,
     onRunRule: (RuleEntity, (RuleRunResult) -> Unit) -> Unit,
     permissionsGranted: Boolean,
@@ -196,7 +196,11 @@ fun RulesScreen(
                         rule = rule,
                         isRunning = isRunning,
                         onEditRule = { onEditRule(rule.id) },
-                        onToggle = { enabled -> onToggleRule(rule, enabled) },
+                        onToggle = { enabled ->
+                            coroutineScope.launch {
+                                onToggleRule(rule, enabled)?.let { snackbarHostState.showSnackbar(it) }
+                            }
+                        },
                         onDelete = { onDeleteRule(rule) },
                         onRunOnce = { handleRunRule(rule) }
                     )
@@ -322,30 +326,27 @@ internal fun formatRunResultMessage(rule: RuleEntity, result: RuleRunResult): St
         TransferMode.MOVE -> "Moved"
         TransferMode.COPY -> "Copied"
     }
-    if (!result.error.isNullOrBlank()) {
-        val progressParts = buildList {
-            if (result.transferred > 0) add("$verb ${result.transferred}")
-            if (result.skipped > 0) add("skipped ${result.skipped}")
-            if (result.failed > 0) add("failed ${result.failed}")
-        }
-        return if (progressParts.isEmpty()) {
-            "Error: ${result.error}"
-        } else {
-            val summary = progressParts.joinToString(", ")
-                .replaceFirstChar { it.uppercase(Locale.ROOT) }
-            "$summary. Error: ${result.error}"
-        }
-    }
-    if (result.deferredForWifi) {
+    val hasError = !result.error.isNullOrBlank()
+    if (!hasError && result.deferredForWifi) {
         return "Deferred until connected to Wi-Fi."
     }
-    if (result.transferred == 0 && result.skipped == 0 && result.failed == 0) {
-        return "No matching files found."
-    }
-    val parts = buildList {
-        if (result.transferred > 0) add("$verb ${result.transferred} file(s)")
-        if (result.skipped > 0) add("skipped ${result.skipped}")
+
+    val waiting = result.waitingForStability.coerceAtLeast(0)
+    val pending = result.waitingForDestination.coerceAtLeast(0)
+    val skipped = (result.skipped - waiting - pending).coerceAtLeast(0)
+    val transferredSuffix = if (hasError) "" else " file(s)"
+    val summary = buildList {
+        if (result.transferred > 0) add("$verb ${result.transferred}$transferredSuffix")
+        if (skipped > 0) add("skipped $skipped")
+        if (waiting > 0) add("$waiting waiting for stability")
+        if (pending > 0) add("$pending waiting for the destination provider")
         if (result.failed > 0) add("failed ${result.failed}")
+    }.joinToString(", ").replaceFirstChar { it.uppercase(Locale.ROOT) }
+
+    return when {
+        hasError && summary.isEmpty() -> "Error: ${result.error}"
+        hasError -> "$summary. Error: ${result.error}"
+        summary.isEmpty() -> "No matching files found."
+        else -> "$summary."
     }
-    return parts.joinToString(", ").replaceFirstChar { it.uppercase(Locale.ROOT) } + "."
 }

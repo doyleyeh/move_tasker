@@ -3,6 +3,7 @@ package com.example.movetasker.storage
 import android.content.Context
 import android.os.Bundle
 import android.provider.DocumentsContract
+import androidx.room.Room
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.example.movetasker.data.entity.ConflictPolicy
@@ -12,6 +13,8 @@ import com.example.movetasker.data.entity.MoveLogEntity
 import com.example.movetasker.data.entity.MoveStatus
 import com.example.movetasker.data.entity.RuleEntity
 import com.example.movetasker.data.entity.TransferMode
+import com.example.movetasker.data.local.AppDatabase
+import com.example.movetasker.data.repository.MoveTaskerRepository
 import com.example.movetasker.util.PermissionHelper
 import com.example.movetasker.util.RuleExecutionStore
 import com.example.movetasker.util.RuleExecutor
@@ -235,6 +238,19 @@ class SafStorageEndpointTest {
 
     private fun getStats(): Bundle = callProvider(TestDocumentsProvider.METHOD_GET_STATS)
 
+    private fun markPartial(docIdPrefix: String?) {
+        callProvider(TestDocumentsProvider.METHOD_CONFIGURE, Bundle().apply {
+            putString(TestDocumentsProvider.EXTRA_PARTIAL_DOC_ID_PREFIX, docIdPrefix)
+        })
+    }
+
+    private fun markPartialOnRead(docIdPrefix: String) {
+        callProvider(TestDocumentsProvider.METHOD_CONFIGURE, Bundle().apply {
+            putString(TestDocumentsProvider.EXTRA_PARTIAL_DOC_ID_PREFIX, null)
+            putString(TestDocumentsProvider.EXTRA_PARTIAL_ON_READ_PREFIX, docIdPrefix)
+        })
+    }
+
     private fun queryCountFor(stats: Bundle, parentDocId: String): Int {
         return stats.getBundle(TestDocumentsProvider.EXTRA_QUERY_CHILD_BY_PARENT)
             ?.getInt(parentDocId, 0) ?: 0
@@ -262,6 +278,144 @@ class SafStorageEndpointTest {
             treeUri = TestDocumentsProvider.ROOT_TREE_URI,
             displayLabel = label
         )
+    }
+
+    @Test
+    @androidx.test.filters.SdkSuppress(minSdkVersion = 29)
+    fun stableSafMoveRequiresSeparateObservationsAfterChangesAndPartialFlag() = runBlocking {
+        val name = "clip.mp4"
+        val finalBytes = "finished video".toByteArray()
+        val modified = 1_700_000_000_000L
+        seedFile(name, byteArrayOf(1), modified)
+        seedFile("download.PART", byteArrayOf(2), modified)
+        seedFile("download.CRDOWNLOAD", byteArrayOf(3), modified)
+        val destDir = context.cacheDir.resolve("stable-move-${System.nanoTime()}").apply { check(mkdir()) }
+        val dbName = "stable-move-${System.nanoTime()}.db"
+        fun openDb() = Room.databaseBuilder(context, AppDatabase::class.java, dbName).build()
+        var db = openDb()
+        var clock = modified
+        var opened = 0
+        val rule = RuleEntity(id = 1, name = "Video", sourcePath = "Test SAF",
+            sourceUri = TestDocumentsProvider.ROOT_TREE_URI.toString(), destinationPath = destDir.path,
+            waitForStableFiles = true)
+        suspend fun scan() = RuleExecutor(
+            MoveTaskerRepository(db.ruleDao(), db.moveLogDao(), db.copiedRecordDao()),
+            {
+                val saf = newEndpoint()
+                val source = object : StorageEndpoint by saf {
+                    override fun openInputStream(item: StorageItem): InputStream {
+                        opened++
+                        return saf.openInputStream(item)
+                    }
+                }
+                source to LocalStorageEndpoint(destDir)
+            }, { true }, elapsedRealtimeMillis = { clock }
+        ).executeRule(rule)
+        try {
+            db.ruleDao().insertRule(rule)
+            val first = scan()
+            assertNull(first.error)
+            assertEquals(3, first.skipped)
+            assertEquals(1, first.waitingForStability)
+            clock += 60_000
+            // Same modification time, different size.
+            seedFile(name, finalBytes, modified)
+            assertEquals(1, scan().waitingForStability)
+            clock += 60_000
+            // Same bytes and size, different modification time.
+            seedFile(name, finalBytes, modified + 2_000)
+            assertEquals(1, scan().waitingForStability)
+            clock += 60_000
+            markPartial(getDocIdFor(name))
+            val partial = scan()
+            assertEquals(3, partial.skipped)
+            assertEquals(0, partial.waitingForStability)
+            assertTrue(db.ruleDao().fileObservations(rule.id).isEmpty())
+            markPartial(null)
+            assertEquals(1, scan().waitingForStability)
+            db.close()
+            db = openDb()
+            assertEquals(rule, db.ruleDao().getRuleById(rule.id))
+            assertEquals(1, db.ruleDao().fileObservations(rule.id).size)
+            clock += 59_999
+            assertEquals(1, scan().waitingForStability)
+            assertEquals(0, opened)
+            assertFalse(destDir.resolve(name).exists())
+            clock++
+            val moved = scan()
+            assertNull(moved.error)
+            assertEquals(0, moved.failed)
+            assertEquals(1, moved.transferred)
+            assertArrayEquals(finalBytes, destDir.resolve(name).readBytes())
+            assertFalse(backingFileExists(name))
+            assertTrue(backingFileExists("download.PART"))
+            assertTrue(backingFileExists("download.CRDOWNLOAD"))
+            assertTrue(db.ruleDao().fileObservations(rule.id).isEmpty())
+        } finally {
+            db.close()
+            context.deleteDatabase(dbName)
+            destDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun stableSafCopyRestartsWhenMetadataIsMissingOrDocumentIdentityChanges() = runBlocking {
+        val name = "clip.mp4"
+        val bytes = "media".toByteArray()
+        seedFile(name, bytes, 1_700_000_000_000L)
+        val destDir = context.cacheDir.resolve("stable-copy-${System.nanoTime()}").apply { check(mkdir()) }
+        val db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java).build()
+        val store = MoveTaskerRepository(db.ruleDao(), db.moveLogDao(), db.copiedRecordDao())
+        val rule = RuleEntity(id = 1, name = "Media", sourcePath = "Test SAF",
+            sourceUri = TestDocumentsProvider.ROOT_TREE_URI.toString(), destinationPath = destDir.path,
+            transferMode = TransferMode.COPY, waitForStableFiles = true)
+        var clock = 10_000L
+        var opened = 0
+        val executor = RuleExecutor(store, {
+            val saf = newEndpoint()
+            val source = object : StorageEndpoint by saf {
+                override fun openInputStream(item: StorageItem): InputStream {
+                    opened++
+                    return saf.openInputStream(item)
+                }
+            }
+            source to LocalStorageEndpoint(destDir)
+        }, { true }, elapsedRealtimeMillis = { clock })
+        try {
+            store.insertRule(rule)
+            assertEquals(1, executor.executeRule(rule).waitingForStability)
+            for (fault in listOf("missing-size", "missing-modified")) {
+                clock += 60_000
+                callProvider(TestDocumentsProvider.METHOD_CONFIGURE, Bundle().apply {
+                    putString(TestDocumentsProvider.EXTRA_LISTING_FAULT, fault)
+                })
+                val missing = newEndpoint().listChildren("").single()
+                if (fault == "missing-size") assertEquals(-1L, missing.size)
+                else assertEquals(0L, missing.lastModified)
+                assertEquals(1, executor.executeRule(rule).waitingForStability)
+                assertTrue(db.ruleDao().fileObservations(rule.id).isEmpty())
+                callProvider(TestDocumentsProvider.METHOD_CONFIGURE, Bundle().apply {
+                    putString(TestDocumentsProvider.EXTRA_LISTING_FAULT, null)
+                })
+                assertEquals(1, executor.executeRule(rule).waitingForStability)
+            }
+            val oldId = getDocIdFor(name)
+            configureProvider(opaqueIds = true)
+            assertTrue(oldId != getDocIdFor(name))
+            clock += 60_000
+            assertEquals(1, executor.executeRule(rule).waitingForStability)
+            assertEquals(1, db.ruleDao().fileObservations(rule.id).size)
+            assertEquals(0, opened)
+            clock += 60_000
+            assertEquals(1, executor.executeRule(rule).transferred)
+            assertTrue(backingFileExists(name))
+            assertArrayEquals(bytes, destDir.resolve(name).readBytes())
+            assertEquals(0, executor.executeRule(rule).transferred)
+            assertEquals(1, db.ruleDao().fileObservations(rule.id).size)
+        } finally {
+            db.close()
+            destDir.deleteRecursively()
+        }
     }
 
     @Test
@@ -853,7 +1007,7 @@ class SafStorageEndpointTest {
         val executor = RuleExecutor(
             store = noopStore,
             endpointFactory = { subEp to parentEp },
-            isUnmeteredNetwork = { true }
+            isWifiConnected = { true }
         )
         val rule = RuleEntity(
             id = 500L,
@@ -1037,7 +1191,7 @@ class SafStorageEndpointTest {
             val executor = RuleExecutor(
                 store = store,
                 endpointFactory = { newEndpoint("Dup SAF") to LocalStorageEndpoint(localDestDir) },
-                isUnmeteredNetwork = { true }
+                isWifiConnected = { true }
             )
             val rule = RuleEntity(
                 id = 501L,
@@ -1093,7 +1247,7 @@ class SafStorageEndpointTest {
             val executor = RuleExecutor(
                 store = noopStore,
                 endpointFactory = { newEndpoint("Dup Move SAF") to LocalStorageEndpoint(localDestDir) },
-                isUnmeteredNetwork = { true }
+                isWifiConnected = { true }
             )
             val rule = RuleEntity(
                 id = 502L,
@@ -1147,7 +1301,7 @@ class SafStorageEndpointTest {
             val executor = RuleExecutor(
                 store = store,
                 endpointFactory = { newEndpoint("NoRename SAF") to LocalStorageEndpoint(localDestDir) },
-                isUnmeteredNetwork = { true }
+                isWifiConnected = { true }
             )
             val rule = RuleEntity(
                 id = 503L,
@@ -1219,7 +1373,7 @@ class SafStorageEndpointTest {
             val executor = RuleExecutor(
                 store = noopStore,
                 endpointFactory = { wrappedSource to newEndpoint("Dest SAF") },
-                isUnmeteredNetwork = { true }
+                isWifiConnected = { true }
             )
             val rule = RuleEntity(
                 id = 504L,
@@ -1388,7 +1542,7 @@ class SafStorageEndpointTest {
             val executor = RuleExecutor(
                 store = store,
                 endpointFactory = { newEndpoint("Dup Dir SAF") to LocalStorageEndpoint(localDestDir) },
-                isUnmeteredNetwork = { true }
+                isWifiConnected = { true }
             )
             val rule = RuleEntity(
                 id = 505L,
@@ -1498,7 +1652,7 @@ class SafStorageEndpointTest {
             val moveExecutor = RuleExecutor(
                 store = moveStore,
                 endpointFactory = { newEndpoint("Retry SAF") to LocalStorageEndpoint(moveDestDir) },
-                isUnmeteredNetwork = { true }
+                isWifiConnected = { true }
             )
             val moveRule = RuleEntity(
                 id = 510L,
@@ -1540,7 +1694,7 @@ class SafStorageEndpointTest {
             val copyExecutor = RuleExecutor(
                 store = copyStore,
                 endpointFactory = { newEndpoint("Copy Retry SAF") to LocalStorageEndpoint(copyDestDir) },
-                isUnmeteredNetwork = { true }
+                isWifiConnected = { true }
             )
             val copyRule = RuleEntity(
                 id = 511L,
@@ -1587,7 +1741,7 @@ class SafStorageEndpointTest {
             val executor = RuleExecutor(
                 store = newMemoryStore(),
                 endpointFactory = { newEndpoint("Three Photos SAF") to LocalStorageEndpoint(destDir) },
-                isUnmeteredNetwork = { true }
+                isWifiConnected = { true }
             )
             val rule = RuleEntity(
                 id = 512L,
@@ -1609,6 +1763,262 @@ class SafStorageEndpointTest {
             assertEquals(setOf("first", "second", "third"), contents)
         } finally {
             destDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    @androidx.test.filters.SdkSuppress(minSdkVersion = 29)
+    fun partialDocumentIsDeferredUntilProviderClearsFlagForCopyAndMove() = runBlocking {
+        val name = "download.txt"
+        val bytes = "readable but unfinished".toByteArray()
+        seedFile(name, bytes)
+        val docId = getDocIdFor(name)
+        val docUri = DocumentsContract.buildDocumentUriUsingTree(TestDocumentsProvider.ROOT_TREE_URI, docId)
+        val destDir = java.io.File(context.cacheDir, "partial_${System.nanoTime()}").apply { mkdirs() }
+        try {
+            for (mode in listOf(TransferMode.COPY, TransferMode.MOVE)) {
+                markPartial(docId)
+                val existing = destDir.resolve(name).apply { writeText("previous destination") }
+                assertArrayEquals(bytes, context.contentResolver.openInputStream(docUri)!!.use { it.readBytes() })
+                assertNotNull(newEndpoint().findUniqueChild("", name))
+                val executor = RuleExecutor(newMemoryStore(), { newEndpoint() to LocalStorageEndpoint(destDir) }, { true })
+                val rule = RuleEntity(name = "Download", sourcePath = "Test SAF",
+                    sourceUri = TestDocumentsProvider.ROOT_TREE_URI.toString(), destinationPath = destDir.absolutePath,
+                    transferMode = mode, conflictPolicy = ConflictPolicy.OVERWRITE)
+
+                val waiting = executor.executeRule(rule)
+                assertNull(waiting.error)
+                assertEquals(1, waiting.skipped)
+                assertEquals(0, waiting.transferred)
+                assertEquals(0, waiting.failed)
+                assertArrayEquals(bytes, backingFileBytes(name))
+                assertEquals("previous destination", existing.readText())
+
+                markPartial(null)
+                assertEquals(1, executor.executeRule(rule).transferred)
+                assertArrayEquals(bytes, existing.readBytes())
+                assertEquals(mode == TransferMode.COPY, backingFileExists(name))
+            }
+        } finally {
+            destDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    @androidx.test.filters.SdkSuppress(minSdkVersion = 29)
+    fun moveKeepsSourceWhenProviderMarksItPartialDuringRead() = runBlocking {
+        val name = "changing.txt"
+        val bytes = "unchanged bytes".toByteArray()
+        seedFile(name, bytes)
+        val docId = getDocIdFor(name)
+        val destDir = java.io.File(context.cacheDir, "becomes_partial_${System.nanoTime()}").apply { mkdirs() }
+        try {
+            val rule = RuleEntity(name = "Download", sourcePath = "Test SAF",
+                sourceUri = TestDocumentsProvider.ROOT_TREE_URI.toString(), destinationPath = destDir.absolutePath,
+                conflictPolicy = ConflictPolicy.OVERWRITE)
+            for (partialId in listOf(docId, TestDocumentsProvider.ROOT_DOC_ID + DELETE_STAGING_PREFIX)) {
+                markPartial(null)
+                val delegate = newEndpoint()
+                val source = object : StorageEndpoint by delegate {
+                    override fun openInputStream(item: StorageItem): InputStream =
+                        delegate.openInputStream(item).also { markPartial(partialId) }
+                }
+                val executor = RuleExecutor(newMemoryStore(), { source to LocalStorageEndpoint(destDir) }, { true })
+                val result = executor.executeRule(rule)
+                assertNull(result.error)
+                assertEquals(0, result.transferred)
+                assertEquals(1, result.failed)
+                assertArrayEquals(bytes, backingFileBytes(name))
+                assertArrayEquals(bytes, destDir.resolve(name).readBytes())
+                assertEquals(listOf(name), listBackingNames())
+            }
+        } finally {
+            destDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    @androidx.test.filters.SdkSuppress(minSdkVersion = 29)
+    fun partialPublicationsRemainVisibleInTheDestinationCache() {
+        val dest = newEndpoint()
+        val bytes = "content".toByteArray()
+        markPartial(TestDocumentsProvider.ROOT_DOC_ID)
+        assertThrows(IOException::class.java) {
+            dest.writeFile("", "verified.txt", "text/plain", bytes.inputStream(), bytes.size.toLong(), false, true)
+        }
+        assertEquals(true, dest.findChild("", "verified.txt")?.isPartial)
+
+        dest.writeFile("", "copied.txt", "text/plain", bytes.inputStream(), bytes.size.toLong())
+        assertEquals(true, dest.findChild("", "copied.txt")?.isPartial)
+        dest.writeFile("", "copied.txt", "text/plain", bytes.inputStream(), bytes.size.toLong(), true)
+        assertEquals(true, dest.findChild("", "copied.txt")?.isPartial)
+    }
+
+    @Test
+    @androidx.test.filters.SdkSuppress(minSdkVersion = 29)
+    fun partialCopyKeepsPreviousBackupUntilThePublishedBytesAreConfirmed() = runBlocking {
+        val name = "cloud.txt"
+        val before = "first backup".toByteArray()
+        val after = "updated backup".toByteArray()
+        seedFile(name, before)
+        val publicId = getDocIdFor(name)
+        val source = context.cacheDir.resolve("pending-upload-${System.nanoTime()}").apply { check(mkdir()) }
+        source.resolve(name).writeBytes(after)
+        val dbName = "pending-upload-${System.nanoTime()}.db"
+        fun openDb() = Room.databaseBuilder(context, AppDatabase::class.java, dbName).build()
+        var db = openDb()
+        val rule = RuleEntity(id = 1, name = "Backup", sourcePath = source.path, destinationPath = "Cloud",
+            destinationUri = TestDocumentsProvider.ROOT_TREE_URI.toString(),
+            transferMode = TransferMode.COPY, conflictPolicy = ConflictPolicy.OVERWRITE)
+        suspend fun scan() = RuleExecutor(
+            MoveTaskerRepository(db.ruleDao(), db.moveLogDao(), db.copiedRecordDao()),
+            { LocalStorageEndpoint(source) to newEndpoint() }, { true }
+        ).executeRule(rule)
+        try {
+            db.ruleDao().insertRule(rule)
+            markPartial(publicId)
+            val first = scan()
+            assertEquals(1, first.waitingForDestination)
+            assertEquals(0, first.transferred)
+            val backup = listBackingNames().single { it.startsWith(BACKUP_FILE_PREFIX) }
+            assertArrayEquals(before, backingFileBytes(backup))
+            db.close()
+            db = openDb()
+            assertEquals(1, scan().waitingForDestination)
+            assertEquals(setOf(name, backup), listBackingNames().toSet())
+            assertTrue(source.resolve(name).delete())
+            markPartial(null)
+            assertEquals(1, scan().transferred)
+            assertArrayEquals(after, backingFileBytes(name))
+            assertEquals(listOf(name), listBackingNames())
+            assertEquals(0, scan().transferred)
+        } finally {
+            db.close()
+            context.deleteDatabase(dbName)
+            source.deleteRecursively()
+        }
+    }
+
+    @Test
+    @androidx.test.filters.SdkSuppress(minSdkVersion = 29)
+    fun moveRestoresStagedSourceMarkedPartialDuringFinalRead() = runBlocking {
+        val name = "source.txt"
+        val bytes = "still downloading".toByteArray()
+        seedFile(name, bytes)
+        markPartialOnRead(TestDocumentsProvider.ROOT_DOC_ID + DELETE_STAGING_PREFIX)
+        val destDir = java.io.File(context.cacheDir, "staged_partial_${System.nanoTime()}").apply { mkdirs() }
+        try {
+            val executor = RuleExecutor(newMemoryStore(), { newEndpoint() to LocalStorageEndpoint(destDir) }, { true })
+            val rule = RuleEntity(name = "Download", sourcePath = "Test SAF",
+                sourceUri = TestDocumentsProvider.ROOT_TREE_URI.toString(), destinationPath = destDir.absolutePath)
+            assertEquals(1, executor.executeRule(rule).failed)
+            assertEquals(listOf(name), listBackingNames())
+            assertArrayEquals(bytes, backingFileBytes(name))
+            assertArrayEquals(bytes, destDir.resolve(name).readBytes())
+        } finally {
+            destDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    @androidx.test.filters.SdkSuppress(minSdkVersion = 29)
+    fun failedFinalStatusQueryRestoresSourceWithAndWithoutVerificationDescriptor() = runBlocking {
+        val name = "active.txt"
+        val bytes = "changing file".toByteArray()
+        seedFile(name, bytes)
+        val destDir = java.io.File(context.cacheDir, "failed_status_${System.nanoTime()}").apply { mkdirs() }
+        try {
+            val rule = RuleEntity(name = "Status", sourcePath = "Test SAF",
+                sourceUri = TestDocumentsProvider.ROOT_TREE_URI.toString(), destinationPath = destDir.absolutePath,
+                conflictPolicy = ConflictPolicy.OVERWRITE)
+            for (failOpen in listOf(false, true)) {
+                val delegate = newEndpoint()
+                val source = object : StorageEndpoint by delegate {
+                    override fun deleteStagedIfUnchanged(
+                        stagedItem: StorageItem, originalItem: StorageItem, expectedSize: Long, expectedSha256: ByteArray
+                    ): SafeDeleteResult {
+                        callProvider(TestDocumentsProvider.METHOD_CONFIGURE, Bundle().apply {
+                            putString(TestDocumentsProvider.EXTRA_FAIL_NEXT_QUERY_ID, stagedItem.nativeRef as String)
+                            if (failOpen) putString(TestDocumentsProvider.EXTRA_FAIL_READBACK_ON_NAME, stagedItem.name)
+                        })
+                        return delegate.deleteStagedIfUnchanged(stagedItem, originalItem, expectedSize, expectedSha256)
+                    }
+                }
+                val executor = RuleExecutor(newMemoryStore(), { source to LocalStorageEndpoint(destDir) }, { true })
+                assertEquals(1, executor.executeRule(rule).failed)
+                assertEquals(listOf(name), listBackingNames())
+                assertArrayEquals(bytes, backingFileBytes(name))
+                assertArrayEquals(bytes, destDir.resolve(name).readBytes())
+            }
+        } finally {
+            destDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    @androidx.test.filters.SdkSuppress(minSdkVersion = 29)
+    fun overwriteDefersSourceMarkedPartialSinceListing() = runBlocking {
+        val name = "source.txt"
+        val bytes = "downloading".toByteArray()
+        seedFile(name, bytes)
+        val docId = getDocIdFor(name)
+        val destDir = java.io.File(context.cacheDir, "overwrite_partial_${System.nanoTime()}").apply { mkdirs() }
+        try {
+            val existing = destDir.resolve(name).apply { writeText("earlier backup") }
+            val delegate = LocalStorageEndpoint(destDir)
+            val dest = object : StorageEndpoint by delegate {
+                override fun findChild(relativeDir: String, displayName: String): StorageItem? =
+                    delegate.findChild(relativeDir, displayName).also { markPartial(docId) }
+            }
+            val executor = RuleExecutor(newMemoryStore(), { newEndpoint() to dest }, { true })
+            val rule = RuleEntity(name = "Download", sourcePath = "Test SAF", transferMode = TransferMode.COPY,
+                sourceUri = TestDocumentsProvider.ROOT_TREE_URI.toString(), destinationPath = destDir.absolutePath,
+                conflictPolicy = ConflictPolicy.OVERWRITE)
+            assertEquals(1, executor.executeRule(rule).skipped)
+            assertEquals("earlier backup", existing.readText())
+            assertArrayEquals(bytes, backingFileBytes(name))
+        } finally {
+            destDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    @androidx.test.filters.SdkSuppress(minSdkVersion = 29)
+    fun moveCannotUseReadablePartialDestinationAsVerifiedBackup() = runBlocking {
+        val name = "target.txt"
+        val bytes = "original".toByteArray()
+        val srcDir = java.io.File(context.cacheDir, "partial_target_${System.nanoTime()}").apply { mkdirs() }
+        try {
+            val original = srcDir.resolve(name).apply { writeBytes(bytes) }
+            val errors = mutableListOf<String?>()
+            val store = newMemoryStore(errors)
+            val executor = RuleExecutor(store, { LocalStorageEndpoint(srcDir) to newEndpoint() }, { true })
+            val rule = RuleEntity(
+                name = "Verify backup", sourcePath = srcDir.absolutePath, destinationPath = "Test SAF",
+                destinationUri = TestDocumentsProvider.ROOT_TREE_URI.toString(), conflictPolicy = ConflictPolicy.OVERWRITE
+            )
+            val docId = getDocIdFor(name)
+
+            // Fresh publication, overwrite, and retrying a previously recorded MOVE must all keep the source.
+            repeat(2) {
+                markPartialOnRead(docId)
+                assertEquals(1, executor.executeRule(rule).failed)
+                assertTrue(errors.last().orEmpty().contains("incomplete"))
+                assertArrayEquals(bytes, original.readBytes())
+                assertArrayEquals(bytes, backingFileBytes(name))
+            }
+            store.recordCopied(rule.id, name, original.length(), original.lastModified(), 1L, name, TransferMode.MOVE, "")
+            markPartialOnRead(docId)
+            assertEquals(1, executor.executeRule(rule).failed)
+            assertTrue(errors.last().orEmpty().contains("incomplete"))
+            assertArrayEquals(bytes, original.readBytes())
+
+            markPartial(null)
+            assertEquals(1, executor.executeRule(rule).transferred)
+            assertFalse(original.exists())
+            assertArrayEquals(bytes, backingFileBytes(name))
+        } finally {
+            srcDir.deleteRecursively()
         }
     }
 
@@ -1657,7 +2067,7 @@ class SafStorageEndpointTest {
             val executor = RuleExecutor(
                 store = newMemoryStore(),
                 endpointFactory = { wrappedSource to LocalStorageEndpoint(destDir) },
-                isUnmeteredNetwork = { true }
+                isWifiConnected = { true }
             )
             val rule = RuleEntity(
                 id = 513L,
@@ -1698,7 +2108,7 @@ class SafStorageEndpointTest {
             val executor = RuleExecutor(
                 store = newMemoryStore(),
                 endpointFactory = { newEndpoint("Skip Dup SAF") to LocalStorageEndpoint(destDir) },
-                isUnmeteredNetwork = { true }
+                isWifiConnected = { true }
             )
             val rule = RuleEntity(
                 id = 514L,
@@ -1738,7 +2148,7 @@ class SafStorageEndpointTest {
             val executor = RuleExecutor(
                 store = store,
                 endpointFactory = { newEndpoint("NoRename Retry SAF") to LocalStorageEndpoint(destDir) },
-                isUnmeteredNetwork = { true }
+                isWifiConnected = { true }
             )
             val rule = RuleEntity(
                 id = 515L,
@@ -1783,7 +2193,7 @@ class SafStorageEndpointTest {
             val executor = RuleExecutor(
                 store = newMemoryStore(),
                 endpointFactory = { LocalStorageEndpoint(localSrcDir) to newEndpoint("Verify SAF") },
-                isUnmeteredNetwork = { true }
+                isWifiConnected = { true }
             )
             val rule = RuleEntity(
                 id = 520L,
@@ -1837,7 +2247,7 @@ class SafStorageEndpointTest {
             val executor = RuleExecutor(
                 store = store,
                 endpointFactory = { newEndpoint("Claimed SAF") to LocalStorageEndpoint(destDir) },
-                isUnmeteredNetwork = { true }
+                isWifiConnected = { true }
             )
             val rule = RuleEntity(
                 id = 522L,
@@ -1883,7 +2293,7 @@ class SafStorageEndpointTest {
             val executor = RuleExecutor(
                 store = newMemoryStore(recordedErrors = errors),
                 endpointFactory = { newEndpoint("RescueFail SAF") to LocalStorageEndpoint(destDir) },
-                isUnmeteredNetwork = { true }
+                isWifiConnected = { true }
             )
             val rule = RuleEntity(
                 id = 523L,
@@ -1923,7 +2333,7 @@ class SafStorageEndpointTest {
             val executor = RuleExecutor(
                 store = newMemoryStore(),
                 endpointFactory = { newEndpoint("SecDel SAF") to LocalStorageEndpoint(destDir) },
-                isUnmeteredNetwork = { true }
+                isWifiConnected = { true }
             )
             val rule = RuleEntity(
                 id = 524L,
@@ -1970,7 +2380,7 @@ class SafStorageEndpointTest {
             val executor = RuleExecutor(
                 store = newMemoryStore(),
                 endpointFactory = { newEndpoint("Case SAF") to LocalStorageEndpoint(sharedDest) },
-                isUnmeteredNetwork = { true }
+                isWifiConnected = { true }
             )
             val rule = RuleEntity(
                 id = 525L,
@@ -2016,7 +2426,7 @@ class SafStorageEndpointTest {
             val executorA = RuleExecutor(
                 store = newMemoryStore(recordedErrors = errorsA),
                 endpointFactory = { LocalStorageEndpoint(localSrcDir) to newEndpoint("Path SAF") },
-                isUnmeteredNetwork = { true }
+                isWifiConnected = { true }
             )
             val ruleA = RuleEntity(
                 id = 526L,
@@ -2052,7 +2462,7 @@ class SafStorageEndpointTest {
             val executorB = RuleExecutor(
                 store = newMemoryStore(recordedErrors = errorsB),
                 endpointFactory = { LocalStorageEndpoint(localSrcDir) to newEndpoint("Path SAF") },
-                isUnmeteredNetwork = { true }
+                isWifiConnected = { true }
             )
 
             val resB = executorB.executeRule(ruleA.copy(id = 527L))
@@ -2090,7 +2500,7 @@ class SafStorageEndpointTest {
             val executorA = RuleExecutor(
                 store = newMemoryStore(),
                 endpointFactory = { LocalStorageEndpoint(srcDir) to inPlaceMutatingDest },
-                isUnmeteredNetwork = { true }
+                isWifiConnected = { true }
             )
             val rule = RuleEntity(
                 id = 528L,
@@ -2131,7 +2541,7 @@ class SafStorageEndpointTest {
             val executorB = RuleExecutor(
                 store = newMemoryStore(recordedErrors = errorsB),
                 endpointFactory = { LocalStorageEndpoint(srcDir) to replacingDest },
-                isUnmeteredNetwork = { true }
+                isWifiConnected = { true }
             )
 
             val resB = executorB.executeRule(rule.copy(id = 529L))
@@ -2200,7 +2610,7 @@ class SafStorageEndpointTest {
             val executor = RuleExecutor(
                 store = legacyStore,
                 endpointFactory = { newEndpoint("HashId SAF") to LocalStorageEndpoint(destDir) },
-                isUnmeteredNetwork = { true }
+                isWifiConnected = { true }
             )
             val rule = RuleEntity(
                 id = 530L,
@@ -2246,7 +2656,7 @@ class SafStorageEndpointTest {
             val executor = RuleExecutor(
                 store = store,
                 endpointFactory = { newEndpoint("SkipEmpty SAF") to LocalStorageEndpoint(destDir) },
-                isUnmeteredNetwork = { true }
+                isWifiConnected = { true }
             )
             val rule = RuleEntity(
                 id = 531L,
@@ -2317,6 +2727,24 @@ class SafStorageEndpointTest {
         } finally {
             sourceDir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun interruptedSafRenameRecoversFromPlannedNameBeforeProviderIdWasSaved() {
+        seedFile("original.txt", "original".toByteArray())
+        val source = newEndpoint()
+        val original = requireNotNull(source.findChild("", "original.txt"))
+        val stage = com.example.movetasker.data.entity.MoveSourceStage(1,
+            buildSafeStagedName(DELETE_STAGING_PREFIX, original.name), "Test SAF",
+            TestDocumentsProvider.ROOT_TREE_URI.toString(), source.canonicalIdentity, "key", original.relativePath,
+            original.parentDocumentId, "destination")
+        val staged = source.stageForSafeDelete(original, stage.requestedName) as DeleteStageResult.Staged
+        seedFile("original.txt", "newer".toByteArray())
+        val recovered = com.example.movetasker.util.restoreInterruptedStage(stage, newEndpoint())
+        assertTrue(recovered.orEmpty().endsWith("original (1).txt"))
+        assertArrayEquals("original".toByteArray(), backingFileBytes("original (1).txt"))
+        assertArrayEquals("newer".toByteArray(), backingFileBytes("original.txt"))
+        assertNull(newEndpoint().findChild("", staged.stagedItem.name))
     }
 
     @Test

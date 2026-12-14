@@ -3,6 +3,7 @@ package com.example.movetasker.util
 import com.example.movetasker.data.entity.ConflictPolicy
 import com.example.movetasker.data.entity.CopiedRecordEntity
 import com.example.movetasker.data.entity.FileTypeFilter
+import com.example.movetasker.data.entity.MoveDestination
 import com.example.movetasker.data.entity.MoveLogEntity
 import com.example.movetasker.data.entity.MoveStatus
 import com.example.movetasker.data.entity.RuleEntity
@@ -12,6 +13,8 @@ import com.example.movetasker.storage.StorageEndpoint
 import com.example.movetasker.storage.StorageItem
 import com.example.movetasker.storage.WrittenFile
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
@@ -36,9 +39,281 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 class RuleExecutorTest {
+    @Test
+    fun overwriteDetectsDifferentBytesWithSameSizeAndTimestamp() = runBlocking {
+        val src = tempFolder.newFolder("overwrite-source")
+        val dst = tempFolder.newFolder("overwrite-target")
+        val file = src.resolve("photo.jpg").apply { writeText("ABC") }
+        val timestamp = file.lastModified()
+        val store = FakeRuleExecutionStore()
+        val executor = RuleExecutor(store, { LocalStorageEndpoint(src) to LocalStorageEndpoint(dst) }, { true })
+        val rule = RuleEntity(id = 1, name = "Backup", sourcePath = src.path, destinationPath = dst.path,
+            transferMode = TransferMode.COPY, conflictPolicy = ConflictPolicy.OVERWRITE)
+        assertEquals(1, executor.executeRule(rule).transferred)
+        file.writeText("DEF")
+        assertTrue(file.setLastModified(timestamp))
+        assertEquals(1, executor.executeRule(rule).transferred)
+        assertEquals("DEF", dst.resolve("photo.jpg").readText())
+        assertEquals(1, executor.executeRule(rule).skipped)
+    }
+
+    @Test
+    fun copyWaitsForPartialPublishedDestinationWithoutCreatingDuplicates() = runBlocking {
+        val src = tempFolder.newFolder("source")
+        val file = src.resolve("file.txt").apply { writeText("twelve bytes") }
+        val backing = InMemorySafEndpoint("Provider", "saf://provider/remote")
+        var partial = true
+        val dest = object : StorageEndpoint by backing {
+            override fun findChild(relativeDir: String, displayName: String): StorageItem? =
+                backing.findChild(relativeDir, displayName)?.copy(isPartial = partial, size = -1L)
+            override fun findUniqueChild(relativeDir: String, displayName: String): StorageItem? =
+                findChild(relativeDir, displayName)
+            override fun statFile(item: StorageItem): StorageItem? = findChild("", item.name)
+            override fun openInputStream(item: StorageItem): InputStream {
+                val bytes = backing.openInputStream(item).use { it.readBytes() }
+                return ByteArrayInputStream(if (partial) bytes.copyOf(4) else bytes)
+            }
+        }
+        val store = FakeRuleExecutionStore()
+        val executor = RuleExecutor(store, { LocalStorageEndpoint(src) to dest }, { true })
+        val rule = RuleEntity(id = 1, name = "Cloud copy", sourcePath = src.path, destinationPath = "Provider",
+            transferMode = TransferMode.COPY, conflictPolicy = ConflictPolicy.RENAME)
+        repeat(2) {
+            val result = executor.executeRule(rule)
+            assertEquals(0, result.transferred)
+            assertEquals(0, result.failed)
+            assertEquals(1, result.waitingForDestination)
+            assertTrue(store.logs.isEmpty())
+            assertEquals(listOf("file.txt"), backing.listChildren("").map { it.name })
+        }
+        partial = false
+        assertEquals(1, executor.executeRule(rule).transferred)
+        assertEquals(1, executor.executeRule(rule).skipped)
+        assertEquals(listOf("file.txt"), backing.listChildren("").map { it.name })
+        assertEquals(MoveStatus.SUCCESS, store.logs.single().status)
+        assertEquals("twelve bytes", file.readText())
+    }
+
+    @Test
+    fun completedPendingUploadStillCopiesChangesMadeWhileWaiting() = runBlocking {
+        val src = tempFolder.newFolder("source")
+        val file = src.resolve("file.txt").apply { writeText("one") }
+        val stamp = file.lastModified()
+        val backing = InMemorySafEndpoint("Provider", "saf://provider/remote")
+        var partial = true
+        val dest = object : StorageEndpoint by backing {
+            override fun findChild(relativeDir: String, displayName: String): StorageItem? =
+                backing.findChild(relativeDir, displayName)?.copy(isPartial = partial)
+            override fun findUniqueChild(relativeDir: String, displayName: String): StorageItem? =
+                findChild(relativeDir, displayName)
+            override fun statFile(item: StorageItem): StorageItem? = findChild("", item.name)
+        }
+        val store = FakeRuleExecutionStore()
+        val executor = RuleExecutor(store, { LocalStorageEndpoint(src) to dest }, { true })
+        val rule = RuleEntity(id = 1, name = "Copy versions", sourcePath = src.path,
+            destinationPath = "Provider", transferMode = TransferMode.COPY, conflictPolicy = ConflictPolicy.RENAME)
+        assertEquals(1, executor.executeRule(rule).waitingForDestination)
+        file.writeText("two")
+        assertTrue(file.setLastModified(stamp))
+        assertEquals(1, executor.executeRule(rule).waitingForDestination)
+        partial = false
+        assertEquals(1, executor.executeRule(rule).transferred)
+        assertEquals(1, executor.executeRule(rule).skipped)
+        val contents = backing.listChildren("").associate { item ->
+            item.name to backing.openInputStream(item).bufferedReader().use { it.readText() }
+        }
+        assertEquals(mapOf("file.txt" to "one", "file (1).txt" to "two"), contents)
+        partial = true
+        // A new pending publication can complete even if the writer removes the local original.
+        val secondSrc = tempFolder.newFolder("second-pending").apply { resolve("new.txt").writeText("original") }
+        val second = rule.copy(id = 2, sourcePath = secondSrc.path)
+        val otherExecutor = RuleExecutor(store, { LocalStorageEndpoint(secondSrc) to dest }, { true })
+        assertEquals(1, otherExecutor.executeRule(second).waitingForDestination)
+        assertTrue(secondSrc.resolve("new.txt").delete())
+        partial = false
+        assertEquals(1, otherExecutor.executeRule(second).transferred)
+        assertEquals(0, otherExecutor.executeRule(second).transferred)
+    }
+
+    @Test
+    fun legacyMetadataCannotConfirmADifferentPreviouslyPartialCopy() = runBlocking {
+        val src = tempFolder.newFolder("legacy-source")
+        val file = src.resolve("file.txt").apply { writeText("new") }
+        val backing = InMemorySafEndpoint("Provider", "saf://provider/legacy")
+        val bytes = "old".toByteArray()
+        backing.writeFile("", file.name, "text/plain", bytes.inputStream(), bytes.size.toLong())
+        var partial = true
+        val dest = object : StorageEndpoint by backing {
+            override fun findChild(relativeDir: String, displayName: String): StorageItem? =
+                backing.findChild(relativeDir, displayName)?.copy(isPartial = partial)
+            override fun findUniqueChild(relativeDir: String, displayName: String): StorageItem? =
+                findChild(relativeDir, displayName)
+            override fun statFile(item: StorageItem): StorageItem? = findChild("", item.name)
+        }
+        val store = FakeRuleExecutionStore()
+        val rule = RuleEntity(id = 1, name = "Legacy", sourcePath = src.path, destinationPath = "Provider",
+            transferMode = TransferMode.COPY, conflictPolicy = ConflictPolicy.OVERWRITE)
+        store.recordCopied(rule.id, file.name, file.length(), file.lastModified(), 1L, file.name, TransferMode.COPY)
+        val executor = RuleExecutor(store, { LocalStorageEndpoint(src) to dest }, { true })
+        assertEquals(1, executor.executeRule(rule).waitingForDestination)
+        partial = false
+        assertEquals(1, executor.executeRule(rule).failed)
+        assertEquals("old", backing.openInputStream(backing.findChild("", file.name)!!).bufferedReader().use { it.readText() })
+        assertTrue(file.delete())
+        assertEquals(1, executor.executeRule(rule).failed)
+        assertTrue(store.logs.none { it.status == MoveStatus.SUCCESS })
+    }
+
 
     @get:Rule
     val tempFolder = TemporaryFolder()
+
+    @Test
+    fun observedMoveLooksUpOnlyCompletedLocalFilesAndPreservesOpenSiblings() = runBlocking {
+        val sourceDir = tempFolder.newFolder("observed")
+        val destDir = tempFolder.newFolder("received")
+        val album = sourceDir.resolve("album").apply { mkdir() }
+        album.resolve("ready.jpg").writeText("ready")
+        val unfinished = album.resolve("unfinished.jpg")
+        val lookups = mutableListOf<String>()
+        val source = object : LocalStorageEndpoint(sourceDir) {
+            override fun findChild(relativeDir: String, displayName: String): StorageItem? {
+                lookups += "$relativeDir/$displayName"
+                return super.findChild(relativeDir, displayName)
+            }
+            override fun listChildren(relativeDir: String): List<StorageItem> =
+                error("An observed file must not enumerate the source")
+        }
+        val rule = RuleEntity(
+            id = 1, name = "Watched image", sourcePath = sourceDir.path, destinationPath = destDir.path,
+            fileTypeFilter = FileTypeFilter.IMAGE, includeSubfolders = true
+        )
+        val executor = RuleExecutor(FakeRuleExecutionStore(), { source to LocalStorageEndpoint(destDir) }, { true })
+        unfinished.outputStream().use { writer ->
+            writer.write(1)
+            val paths = setOf(
+                "album/ready.jpg", "album/ignored.txt", "../outside.jpg", "/absolute.jpg",
+                "album//ready.jpg", "album/./ready.jpg", "folder\\name.jpg",
+                "folder/".repeat(RuleExecutor.MAX_DEPTH + 1) + "deep.jpg"
+            )
+            val result = executor.executeObservedFiles(rule, source.canonicalIdentity, paths)
+            assertEquals(1, result.transferred)
+            assertEquals(0, result.failed)
+            writer.write(2)
+        }
+        assertEquals(listOf("album/ready.jpg"), lookups)
+        assertEquals("ready", destDir.resolve("album/ready.jpg").readText())
+        assertFalse(album.resolve("ready.jpg").exists())
+        assertArrayEquals(byteArrayOf(1, 2), unfinished.readBytes())
+        assertFalse(destDir.resolve("album/unfinished.jpg").exists())
+    }
+
+    @Test
+    fun separateMoveEventsPreserveCaseCollisionsAndOverwriteOnlyTheSameSource() = runBlocking {
+        for (fast in listOf(true, false)) {
+            val src = tempFolder.newFolder("sequential-source-$fast")
+            val dst = tempFolder.newFolder("sequential-dest-$fast")
+            val source = LocalStorageEndpoint(src)
+            val store = FakeRuleExecutionStore()
+            val destination = object : LocalStorageEndpoint(dst) {
+                override fun isCaseInsensitive(relativeDir: String): Boolean = true
+                override fun findChild(relativeDir: String, displayName: String): StorageItem? {
+                    val name = dst.listFiles().orEmpty().firstOrNull { it.name.equals(displayName, true) }?.name
+                    return name?.let { super.findChild(relativeDir, it) }
+                }
+                override fun tryFastLocalMove(sourceFile: File, relativeDir: String, targetName: String): WrittenFile? =
+                    if (fast) super.tryFastLocalMove(sourceFile, relativeDir, targetName) else null
+            }
+            val rule = RuleEntity(id = 1, name = "Moves", sourcePath = src.path, destinationPath = dst.path,
+                conflictPolicy = ConflictPolicy.OVERWRITE)
+            suspend fun move(name: String, content: String, policy: ConflictPolicy = ConflictPolicy.OVERWRITE): RuleRunResult {
+                src.resolve(name).writeText(content)
+                src.resolve(name).setLastModified(1_700_000_000_000L)
+                val executor = RuleExecutor(store, { source to destination }, { true })
+                return executor.executeObservedFiles(rule.copy(conflictPolicy = policy), source.canonicalIdentity, setOf(name))
+            }
+
+            assertEquals(1, move("A.jpg", "first").transferred)
+            assertEquals(1, move("a.jpg", "other").transferred)
+            assertEquals("first", dst.resolve("A.jpg").readText())
+            assertEquals("other", dst.resolve("a (1).jpg").readText())
+            assertEquals(1, move("a.jpg", "third").transferred)
+            assertEquals("third", dst.resolve("a (1).jpg").readText())
+            assertEquals("first", dst.resolve("A.jpg").readText())
+            assertEquals(2, dst.listFiles()!!.size)
+
+            // A freshly recreated, byte-identical source is not a pending deletion.
+            assertEquals(1, move("A.jpg", "first", ConflictPolicy.SKIP).skipped)
+            assertTrue(src.resolve("A.jpg").exists())
+            assertEquals(1, move("A.jpg", "first", ConflictPolicy.RENAME).transferred)
+            assertEquals("first", dst.resolve("A (2).jpg").readText())
+            assertFalse(src.resolve("A.jpg").exists())
+        }
+    }
+
+    @Test
+    fun replacementDuringDestinationLookupIsNotMovedByTheOlderEvent() = runBlocking {
+        val src = tempFolder.newFolder("superseded-source")
+        val dst = tempFolder.newFolder("superseded-dest")
+        val original = src.resolve("ready.jpg").apply { writeText("old") }
+        val source = LocalStorageEndpoint(src)
+        var current = true
+        val destination = object : LocalStorageEndpoint(dst) {
+            override fun findChild(relativeDir: String, displayName: String): StorageItem? {
+                if (current) {
+                    check(original.delete())
+                    original.writeText("new")
+                    current = false
+                }
+                return super.findChild(relativeDir, displayName)
+            }
+        }
+        val rule = RuleEntity(id = 1, name = "Watch", sourcePath = src.path, destinationPath = dst.path)
+        val executor = RuleExecutor(FakeRuleExecutionStore(), { source to destination }, { true })
+        val result = executor.executeObservedFiles(rule, source.canonicalIdentity, setOf("ready.jpg"),
+            isPathCurrent = { current })
+        assertEquals(1, result.skipped)
+        assertEquals(0, result.transferred)
+        assertEquals("new", original.readText())
+        assertFalse(dst.resolve("ready.jpg").exists())
+    }
+
+    @Test
+    fun observedFilesRespectRuleRootScopeAndRecheckEligibilityInsideLock() = runBlocking {
+        val sourceDir = tempFolder.newFolder("watched")
+        val destDir = tempFolder.newFolder("dest")
+        sourceDir.resolve("sub").apply { mkdir() }.resolve("nested.jpg").writeText("nested")
+        sourceDir.resolve("root.jpg").writeText("root")
+        val source = LocalStorageEndpoint(sourceDir)
+        val rule = RuleEntity(id = 1, name = "Flat", sourcePath = sourceDir.path, destinationPath = destDir.path)
+        val executor = RuleExecutor(FakeRuleExecutionStore(), { source to LocalStorageEndpoint(destDir) }, { true })
+        val path = setOf("root.jpg")
+        assertEquals(0, executor.executeObservedFiles(rule, source.canonicalIdentity, setOf("sub/nested.jpg", "sub")).transferred)
+        assertEquals(0, executor.executeObservedFiles(rule, "old-root", path).transferred)
+        assertEquals(0, executor.executeObservedFiles(rule.copy(enabled = false), source.canonicalIdentity, path).transferred)
+
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val holding = async {
+            executor.executeObservedFiles(rule, source.canonicalIdentity, path) {
+                entered.complete(Unit)
+                release.await()
+                false
+            }
+        }
+        entered.await()
+        var enabled = true
+        val queued = async(start = CoroutineStart.UNDISPATCHED) {
+            executor.executeObservedFiles(rule, source.canonicalIdentity, path) { enabled }
+        }
+        enabled = false
+        release.complete(Unit)
+        assertEquals(0, holding.await().transferred)
+        assertEquals(0, queued.await().transferred)
+        assertTrue(sourceDir.resolve("root.jpg").exists())
+        assertTrue(sourceDir.resolve("sub/nested.jpg").exists())
+        assertTrue(destDir.listFiles().orEmpty().isEmpty())
+    }
 
     @Test
     fun moveAndCopyRespectIncludeSubfoldersAndPreserveRelativePaths() = runBlocking {
@@ -62,7 +337,7 @@ class RuleExecutorTest {
         val executor = RuleExecutor(
             store = store,
             endpointFactory = { LocalStorageEndpoint(File(it.sourcePath)) to LocalStorageEndpoint(File(it.destinationPath)) },
-            isUnmeteredNetwork = { true }
+            isWifiConnected = { true }
         )
 
         val flatResult = executor.executeRule(flatRule)
@@ -136,7 +411,7 @@ class RuleExecutorTest {
         val executor = RuleExecutor(
             store = store,
             endpointFactory = { LocalStorageEndpoint(File(it.sourcePath)) to LocalStorageEndpoint(File(it.destinationPath)) },
-            isUnmeteredNetwork = { true }
+            isWifiConnected = { true }
         )
 
         val skipRule = RuleEntity(
@@ -205,7 +480,7 @@ class RuleExecutorTest {
         val executor = RuleExecutor(
             store = store,
             endpointFactory = { LocalStorageEndpoint(File(it.sourcePath)) to LocalStorageEndpoint(File(it.destinationPath)) },
-            isUnmeteredNetwork = { true }
+            isWifiConnected = { true }
         )
 
         // SKIP
@@ -347,7 +622,7 @@ class RuleExecutorTest {
         val executor = RuleExecutor(
             store = store,
             endpointFactory = { LocalStorageEndpoint(File(it.sourcePath)) to LocalStorageEndpoint(File(it.destinationPath)) },
-            isUnmeteredNetwork = { true },
+            isWifiConnected = { true },
             nowMillis = { fakeClock }
         )
 
@@ -426,7 +701,7 @@ class RuleExecutorTest {
         val executor = RuleExecutor(
             store = store,
             endpointFactory = { LocalStorageEndpoint(src) to safDest },
-            isUnmeteredNetwork = { true }
+            isWifiConnected = { true }
         )
 
         // 1. Mid-stream write failure
@@ -471,7 +746,7 @@ class RuleExecutorTest {
         val localExecutor = RuleExecutor(
             store = store,
             endpointFactory = { LocalStorageEndpoint(File(it.sourcePath)) to LocalStorageEndpoint(File(it.destinationPath)) },
-            isUnmeteredNetwork = { true }
+            isWifiConnected = { true }
         )
         val overlapRule = RuleEntity(
             id = 50L,
@@ -512,7 +787,7 @@ class RuleExecutorTest {
         val safExecutor = RuleExecutor(
             store = store,
             endpointFactory = { safSrc to LocalStorageEndpoint(dstLocal) },
-            isUnmeteredNetwork = { true }
+            isWifiConnected = { true }
         )
 
         safSrc.existsError = SecurityException("SAF tree permission revoked")
@@ -557,7 +832,7 @@ class RuleExecutorTest {
                 endpointFactoryCalls.incrementAndGet()
                 LocalStorageEndpoint(src) to safDest
             },
-            isUnmeteredNetwork = { false }
+            isWifiConnected = { false }
         )
 
         val rule = RuleEntity(
@@ -617,7 +892,7 @@ class RuleExecutorTest {
         val executor = RuleExecutor(
             store = store,
             endpointFactory = { LocalStorageEndpoint(src) to safDest },
-            isUnmeteredNetwork = { true }
+            isWifiConnected = { true }
         )
 
         val rule = RuleEntity(
@@ -691,7 +966,7 @@ class RuleExecutorTest {
         val executor = RuleExecutor(
             store = store,
             endpointFactory = { safSrc to LocalStorageEndpoint(dst) },
-            isUnmeteredNetwork = { true }
+            isWifiConnected = { true }
         )
         val rule = RuleEntity(
             id = 80L,
@@ -725,7 +1000,7 @@ class RuleExecutorTest {
         val executorA = RuleExecutor(
             store = store,
             endpointFactory = { safSrcFalse to LocalStorageEndpoint(dstA) },
-            isUnmeteredNetwork = { true }
+            isWifiConnected = { true }
         )
         val ruleA = RuleEntity(
             id = 90L,
@@ -759,7 +1034,7 @@ class RuleExecutorTest {
         val executorB = RuleExecutor(
             store = store,
             endpointFactory = { safSrcThrow to LocalStorageEndpoint(dstB) },
-            isUnmeteredNetwork = { true }
+            isWifiConnected = { true }
         )
         val ruleB = RuleEntity(
             id = 91L,
@@ -809,7 +1084,7 @@ class RuleExecutorTest {
         val executor = RuleExecutor(
             store = store,
             endpointFactory = { LocalStorageEndpoint(src) to safDest },
-            isUnmeteredNetwork = { true }
+            isWifiConnected = { true }
         )
         val rule = RuleEntity(
             id = 92L,
@@ -863,7 +1138,7 @@ class RuleExecutorTest {
         val localExecutor = RuleExecutor(
             store = store,
             endpointFactory = { LocalStorageEndpoint(File(it.sourcePath)) to LocalStorageEndpoint(File(it.destinationPath)) },
-            isUnmeteredNetwork = { true },
+            isWifiConnected = { true },
             hasLocalStoragePermission = { false }
         )
         val localRule = RuleEntity(
@@ -900,7 +1175,7 @@ class RuleExecutorTest {
         val hybridExecutor = RuleExecutor(
             store = store,
             endpointFactory = { LocalStorageEndpoint(localSrc) to hybridSafDst },
-            isUnmeteredNetwork = { true },
+            isWifiConnected = { true },
             hasLocalStoragePermission = { false }
         )
         val hybridRule = RuleEntity(
@@ -932,7 +1207,7 @@ class RuleExecutorTest {
         val safOnlyExecutor = RuleExecutor(
             store = store,
             endpointFactory = { safSrc to safDst },
-            isUnmeteredNetwork = { true },
+            isWifiConnected = { true },
             hasLocalStoragePermission = { false }
         )
         val safOnlyRule = RuleEntity(
@@ -965,7 +1240,7 @@ class RuleExecutorTest {
         val executor = RuleExecutor(
             store = store,
             endpointFactory = { LocalStorageEndpoint(File(it.sourcePath)) to LocalStorageEndpoint(File(it.destinationPath)) },
-            isUnmeteredNetwork = { true }
+            isWifiConnected = { true }
         )
         val rule = RuleEntity(
             id = 98L,
@@ -1017,7 +1292,7 @@ class RuleExecutorTest {
         val executor = RuleExecutor(
             store = store,
             endpointFactory = { LocalStorageEndpoint(src) to safDest },
-            isUnmeteredNetwork = { true }
+            isWifiConnected = { true }
         )
         val rule = RuleEntity(
             id = 99L,
@@ -1073,7 +1348,7 @@ class RuleExecutorTest {
         val executor = RuleExecutor(
             store = store,
             endpointFactory = { LocalStorageEndpoint(src) to safDest },
-            isUnmeteredNetwork = { true }
+            isWifiConnected = { true }
         )
         val rule = RuleEntity(
             id = 101L,
@@ -1141,7 +1416,7 @@ class RuleExecutorTest {
         val executor = RuleExecutor(
             store = store,
             endpointFactory = { raceInjectingSource to safDest },
-            isUnmeteredNetwork = { true }
+            isWifiConnected = { true }
         )
         val rule = RuleEntity(
             id = 102L,
@@ -1189,8 +1464,8 @@ class RuleExecutorTest {
         }
         val delegate = LocalStorageEndpoint(src)
         val racingSource = object : StorageEndpoint by delegate {
-            override fun stageForSafeDelete(item: StorageItem): com.example.movetasker.storage.DeleteStageResult {
-                val res = delegate.stageForSafeDelete(item)
+            override fun stageForSafeDelete(item: StorageItem, stagedName: String): com.example.movetasker.storage.DeleteStageResult {
+                val res = delegate.stageForSafeDelete(item, stagedName)
                 // Second concurrent app creates a brand-new file at original path while mod2 is staged
                 srcFile.writeBytes("newest3".toByteArray())
                 return res
@@ -1201,7 +1476,7 @@ class RuleExecutorTest {
         val executor = RuleExecutor(
             store = store,
             endpointFactory = { racingSource to safDest },
-            isUnmeteredNetwork = { true }
+            isWifiConnected = { true }
         )
         val rule = RuleEntity(
             id = 103L,
@@ -1241,7 +1516,7 @@ class RuleExecutorTest {
         val executor = RuleExecutor(
             store = store,
             endpointFactory = { safSrc to LocalStorageEndpoint(dst) },
-            isUnmeteredNetwork = { true }
+            isWifiConnected = { true }
         )
         val rule = RuleEntity(
             id = 104L,
@@ -1293,7 +1568,7 @@ class RuleExecutorTest {
         val executor = RuleExecutor(
             store = store,
             endpointFactory = { safSrc to LocalStorageEndpoint(dst) },
-            isUnmeteredNetwork = { true }
+            isWifiConnected = { true }
         )
         val rule = RuleEntity(
             id = 105L,
@@ -1366,7 +1641,7 @@ class RuleExecutorTest {
         val executor = RuleExecutor(
             store = store,
             endpointFactory = { raceInjectingSource to safDest },
-            isUnmeteredNetwork = { true }
+            isWifiConnected = { true }
         )
         val rule = RuleEntity(
             id = 106L,
@@ -1405,7 +1680,7 @@ class RuleExecutorTest {
         val executor = RuleExecutor(
             store = store,
             endpointFactory = { LocalStorageEndpoint(File(it.sourcePath)) to LocalStorageEndpoint(File(it.destinationPath)) },
-            isUnmeteredNetwork = { true }
+            isWifiConnected = { true }
         )
         val copyRule = RuleEntity(
             id = 107L,
@@ -1450,7 +1725,7 @@ class RuleExecutorTest {
         val executor = RuleExecutor(
             store = store,
             endpointFactory = { LocalStorageEndpoint(File(it.sourcePath)) to LocalStorageEndpoint(File(it.destinationPath)) },
-            isUnmeteredNetwork = { true }
+            isWifiConnected = { true }
         )
         val rule = RuleEntity(
             id = 108L,
@@ -1505,7 +1780,7 @@ class RuleExecutorTest {
         val executor = RuleExecutor(
             store = store,
             endpointFactory = { failingSource to safDest },
-            isUnmeteredNetwork = { true }
+            isWifiConnected = { true }
         )
         val rule = RuleEntity(
             id = 109L,
@@ -1539,7 +1814,7 @@ class RuleExecutorTest {
         val executor = RuleExecutor(
             store = store,
             endpointFactory = { LocalStorageEndpoint(File(it.sourcePath)) to LocalStorageEndpoint(File(it.destinationPath)) },
-            isUnmeteredNetwork = { true }
+            isWifiConnected = { true }
         )
         val rule = RuleEntity(
             id = 100L,
@@ -1605,7 +1880,7 @@ class RuleExecutorTest {
         val executor = RuleExecutor(
             store = store,
             endpointFactory = { safSrc to LocalStorageEndpoint(dst) },
-            isUnmeteredNetwork = { true }
+            isWifiConnected = { true }
         )
         val rule = RuleEntity(
             id = 112L,
@@ -1642,7 +1917,7 @@ class RuleExecutorTest {
         val executor = RuleExecutor(
             store = FakeRuleExecutionStore(),
             endpointFactory = { safSrc to localDest },
-            isUnmeteredNetwork = { true }
+            isWifiConnected = { true }
         )
         val rule = RuleEntity(
             id = 113L,
@@ -1823,6 +2098,22 @@ class RuleExecutorTest {
     private class FakeRuleExecutionStore : RuleExecutionStore {
         val logs = mutableListOf<MoveLogEntity>()
         private val copied = mutableMapOf<Pair<Long, String>, CopiedRecordEntity>()
+        private val moveDestinations = linkedMapOf<Triple<Long, String, String>, MoveDestination>()
+
+        override suspend fun moveDestination(id: Long, dir: String, name: String): MoveDestination? =
+            synchronized(this) { moveDestinations[Triple(id, dir, name)] }
+
+        override suspend fun lastMovedName(id: Long, sourceKey: String): String? =
+            synchronized(this) { moveDestinations.values.lastOrNull { it.ruleId == id && it.sourceKey == sourceKey }?.displayName }
+
+        override suspend fun updateMoveDestination(rule: RuleEntity, slot: MoveDestination, replacement: MoveDestination?): Boolean =
+            synchronized(this) {
+                val key = Triple(rule.id, slot.directoryKey, slot.nameKey)
+                moveDestinations.remove(key)
+                if (replacement != null) moveDestinations[key] = replacement
+                true
+            }
+
         private var nextLogId = 1L
 
         override suspend fun getCopiedRecord(
@@ -2177,7 +2468,7 @@ class RuleExecutorTest {
         }
 
         @Synchronized
-        override fun stageForSafeDelete(item: StorageItem): com.example.movetasker.storage.DeleteStageResult {
+        override fun stageForSafeDelete(item: StorageItem, stagedName: String): com.example.movetasker.storage.DeleteStageResult {
             if (!supportsStageRename) {
                 return com.example.movetasker.storage.DeleteStageResult.Unsupported
             }
@@ -2185,10 +2476,6 @@ class RuleExecutorTest {
             val vf = files.remove(path)
                 ?: return com.example.movetasker.storage.DeleteStageResult.Failed("Source vanished: $path")
             val parent = parentOf(path)
-            val stagedName = com.example.movetasker.storage.buildSafeStagedName(
-                com.example.movetasker.storage.DELETE_STAGING_PREFIX,
-                item.name
-            )
             val stagedPath = if (parent.isEmpty()) stagedName else "$parent/$stagedName"
             files[stagedPath] = vf
             return com.example.movetasker.storage.DeleteStageResult.Staged(
