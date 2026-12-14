@@ -14,7 +14,7 @@ internal class RuleCycleException : IllegalArgumentException(RULE_CYCLE_MESSAGE)
 internal object RuleCycles {
     private data class Route(
         val from: Int, val to: Int, val pop: List<String>, val push: List<String>,
-        val stopsOnCopy: Boolean, val renamesRetainedCopy: Boolean
+        val repeatsAfterCopy: Boolean
     )
 
     fun wouldCycle(rule: RuleEntity, otherEnabledRules: List<RuleEntity>): Boolean {
@@ -40,8 +40,10 @@ internal object RuleCycles {
             val matches = rules.map { FileRuleEvaluator.matches(it, name, isDirectory = false) }
             if (!matches[0] || !tested.add(matches)) return@any false
             val compatible = routes.filter { matches[it.from] && matches[it.to] }
-            hasLoop(rules, compatible.filterNot { it.stopsOnCopy }, VISITS_RULE) ||
-                compatible.any { it.renamesRetainedCopy } && hasLoop(rules, compatible, VISITS_RULE or RENAMES)
+            // A MOVE-only loop can empty every input even with SKIP. A mixed loop must
+            // also contain an operation that can repeat despite retained COPY inputs.
+            hasLoop(rules, compatible.filter { rules[it.from].transferMode == TransferMode.MOVE }, VISITS_RULE) ||
+                compatible.any { it.repeatsAfterCopy } && hasLoop(rules, compatible, VISITS_RULE or REPEATS_AFTER_COPY)
         }
     }
 
@@ -56,17 +58,16 @@ internal object RuleCycles {
         val writer = rules[from]
         val reader = rules[to]
         if (pop.size > depthLimit(writer) || push.size > depthLimit(reader)) return null
-        // COPY retains its input. SKIP stops before overwriting it. Adjacent COPYs also
-        // deduplicate unchanged bytes. RENAME into a retained input can start a fresh name.
-        val retained = reader.transferMode == TransferMode.COPY
-        return Route(from, to, pop, push,
-            stopsOnCopy = retained && (writer.conflictPolicy == ConflictPolicy.SKIP || writer.transferMode == TransferMode.COPY),
-            renamesRetainedCopy = retained && writer.conflictPolicy == ConflictPolicy.RENAME)
+        // Adjacent COPYs may deduplicate, but a downstream MOVE can empty the last
+        // copy's target on every scan. RENAME can also feed a fresh name past SKIP.
+        val repeatsAfterCopy = writer.conflictPolicy == ConflictPolicy.RENAME ||
+            (writer.transferMode == TransferMode.MOVE && writer.conflictPolicy == ConflictPolicy.OVERWRITE)
+        return Route(from, to, pop, push, repeatsAfterCopy)
     }
 
     private const val REACHED = 1
     private const val VISITS_RULE = 2
-    private const val RENAMES = 4
+    private const val REPEATS_AFTER_COPY = 4
 
     private fun reachable(edges: Map<Int, List<Int>>): Set<Int> {
         val seen = mutableSetOf(0)
@@ -86,7 +87,7 @@ internal object RuleCycles {
         val component = forward.intersect(reachable(edges.groupBy({ it.to }, { it.from })))
         if (component.size < 2) return false
         val routes = edges.filter { it.from in component && it.to in component }
-        if (required and RENAMES != 0 && routes.none { it.renamesRetainedCopy }) return false
+        if (required and REPEATS_AFTER_COPY != 0 && routes.none { it.repeatsAfterCopy }) return false
         if (routes.all { it.pop.isEmpty() && it.push.isEmpty() }) return true
 
         // Preserve the relative directory of the *same* file through each transfer. Entering a
@@ -104,7 +105,7 @@ internal object RuleCycles {
             val target = indexes.getValue(route.to)
             var flags = REACHED
             if (route.from == 0) flags = flags or VISITS_RULE
-            if (route.renamesRetainedCopy) flags = flags or RENAMES
+            if (route.repeatsAfterCopy) flags = flags or REPEATS_AFTER_COPY
             if (names.isEmpty()) flat.add(Arc(cursor, target, "", flags))
             for ((index, name) in names.withIndex()) {
                 val next = if (index == names.lastIndex) target else limits.size.also { limits.add(RuleExecutor.MAX_DEPTH) }

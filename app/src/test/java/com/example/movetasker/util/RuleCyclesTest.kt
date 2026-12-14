@@ -87,4 +87,37 @@ class RuleCyclesTest {
         assertTrue(RuleCycles.wouldCycle(a, listOf(add, remove)))
         assertFalse(RuleCycles.wouldCycle(a, listOf(add, remove.copy(sourcePath = "/b/y"))))
     }
+
+    @Test
+    fun aMoveCanEmptyTheSecondCopyTargetOnEveryScan() {
+        val first = route(1, "/a", "/b").copy(transferMode = TransferMode.COPY, conflictPolicy = ConflictPolicy.OVERWRITE)
+        val second = first.copy(id = 2, sourcePath = "/b", destinationPath = "/c")
+        val back = route(3, "/c", "/a").copy(conflictPolicy = ConflictPolicy.OVERWRITE)
+        for (policy in listOf(ConflictPolicy.OVERWRITE, ConflictPolicy.RENAME)) {
+            val rules = listOf(first, second, back.copy(conflictPolicy = policy))
+            for (candidate in rules) assertTrue(RuleCycles.wouldCycle(candidate, rules))
+        }
+        assertFalse(RuleCycles.wouldCycle(first, listOf(second, back.copy(conflictPolicy = ConflictPolicy.SKIP))))
+        assertFalse(RuleCycles.wouldCycle(first, listOf(second, back.copy(enabled = false))))
+        assertFalse(RuleCycles.wouldCycle(first.copy(extensionsFilter = "jpg"), listOf(second, back.copy(extensionsFilter = "pdf"))))
+        val twoWay = second.copy(destinationPath = "/a")
+        assertFalse(RuleCycles.wouldCycle(first, listOf(twoWay, back, route(4, "/b", "/elsewhere"))))
+    }
+
+    @Test
+    fun aRenamedCopyCanPassThroughAMoveThatSkipsTheOriginalName() {
+        val copy = route(1, "/a", "/b").copy(transferMode = TransferMode.COPY, conflictPolicy = ConflictPolicy.RENAME)
+        val back = route(2, "/b", "/a").copy(conflictPolicy = ConflictPolicy.SKIP)
+        assertTrue(RuleCycles.wouldCycle(copy, listOf(back)))
+        assertFalse(RuleCycles.wouldCycle(copy.copy(conflictPolicy = ConflictPolicy.OVERWRITE), listOf(back)))
+    }
+
+    @Test
+    fun mixedCycleMustReturnToTheSameRelativeDirectory() {
+        val first = route(1, "/a", "/b/sub").copy(transferMode = TransferMode.COPY, conflictPolicy = ConflictPolicy.SKIP)
+        val second = first.copy(id = 2, sourcePath = "/b", destinationPath = "/c", includeSubfolders = true)
+        val back = route(3, "/c/sub", "/a").copy(conflictPolicy = ConflictPolicy.OVERWRITE)
+        assertTrue(RuleCycles.wouldCycle(first, listOf(second, back)))
+        assertFalse(RuleCycles.wouldCycle(first, listOf(second, back.copy(sourcePath = "/c/other"))))
+    }
 }
